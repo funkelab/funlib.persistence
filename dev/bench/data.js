@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795623060868,
+  "lastUpdate": 1796058635627,
   "repoUrl": "https://github.com/funkelab/funlib.persistence",
   "entries": {
     "funlib.persistence": [
@@ -243,6 +243,41 @@ window.BENCHMARK_DATA = {
           {
             "name": "pytest wall time",
             "value": 14.689,
+            "unit": "s",
+            "extra": "`uv run pytest` in the tests job"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "William Patton",
+            "username": "pattonw",
+            "email": "wllmpttn24@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "818f889f4fb8c22e5f02c6718f9c75c6c498c115",
+          "message": "Merge pull request #57 from funkelab/feat/node-arrays-and-block-reads\n\nCSR: from_arrays, read_block, step_edges, edge_ends, extra node attributes in their own directories",
+          "timestamp": "2026-11-30T17:09:20Z",
+          "url": "https://github.com/funkelab/funlib.persistence/commit/818f889f4fb8c22e5f02c6718f9c75c6c498c115"
+        },
+        "date": 1796058635260,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "import funlib.persistence (cold)",
+            "value": 492.863,
+            "range": "± 11.106",
+            "unit": "ms",
+            "extra": "interpreter startup 7.3 ms subtracted; n=10"
+          },
+          {
+            "name": "pytest wall time",
+            "value": 11.892,
             "unit": "s",
             "extra": "`uv run pytest` in the tests job"
           }
