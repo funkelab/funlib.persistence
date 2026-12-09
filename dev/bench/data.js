@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796833918051,
+  "lastUpdate": 1796845000140,
   "repoUrl": "https://github.com/funkelab/funlib.persistence",
   "entries": {
     "funlib.persistence": [
@@ -383,6 +383,41 @@ window.BENCHMARK_DATA = {
           {
             "name": "pytest wall time",
             "value": 16.145,
+            "unit": "s",
+            "extra": "`uv run pytest` in the tests job"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "William Patton",
+            "username": "pattonw",
+            "email": "wllmpttn24@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "1f92e7a387742a49f9747d29aae5c4ecfa14b2ec",
+          "message": "Merge pull request #62 from funkelab/graph-parts\n\nAddress a stored graph by its parts: drop one, list the files of one",
+          "timestamp": "2026-12-09T19:35:21Z",
+          "url": "https://github.com/funkelab/funlib.persistence/commit/1f92e7a387742a49f9747d29aae5c4ecfa14b2ec"
+        },
+        "date": 1796844999824,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "import funlib.persistence (cold)",
+            "value": 636.024,
+            "range": "± 34.618",
+            "unit": "ms",
+            "extra": "interpreter startup 8.3 ms subtracted; n=10"
+          },
+          {
+            "name": "pytest wall time",
+            "value": 16.11,
             "unit": "s",
             "extra": "`uv run pytest` in the tests job"
           }
