@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796833447000,
+  "lastUpdate": 1796833471594,
   "repoUrl": "https://github.com/funkelab/funlib.persistence",
   "entries": {
     "funlib.persistence": [
@@ -313,6 +313,41 @@ window.BENCHMARK_DATA = {
           {
             "name": "pytest wall time",
             "value": 20.044,
+            "unit": "s",
+            "extra": "`uv run pytest` in the tests job"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "William Patton",
+            "username": "pattonw",
+            "email": "wllmpttn24@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "543e8dd3511c5a5be5b0ecda38fb4999e8f60fea",
+          "message": "Merge pull request #59 from funkelab/chore/lock-upgrade\n\nUpgrade uv.lock",
+          "timestamp": "2026-12-09T16:23:13Z",
+          "url": "https://github.com/funkelab/funlib.persistence/commit/543e8dd3511c5a5be5b0ecda38fb4999e8f60fea"
+        },
+        "date": 1796833471237,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "import funlib.persistence (cold)",
+            "value": 557.101,
+            "range": "± 8.028",
+            "unit": "ms",
+            "extra": "interpreter startup 7.1 ms subtracted; n=10"
+          },
+          {
+            "name": "pytest wall time",
+            "value": 13.419,
             "unit": "s",
             "extra": "`uv run pytest` in the tests job"
           }
