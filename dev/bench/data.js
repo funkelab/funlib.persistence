@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796845000140,
+  "lastUpdate": 1796848247835,
   "repoUrl": "https://github.com/funkelab/funlib.persistence",
   "entries": {
     "funlib.persistence": [
@@ -418,6 +418,41 @@ window.BENCHMARK_DATA = {
           {
             "name": "pytest wall time",
             "value": 16.11,
+            "unit": "s",
+            "extra": "`uv run pytest` in the tests job"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "William Patton",
+            "username": "pattonw",
+            "email": "wllmpttn24@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "2a334f02e58e15c4d2ccc2081405ce839f8991e1",
+          "message": "Merge pull request #63 from funkelab/release/0.10.0\n\nRelease 0.10.0",
+          "timestamp": "2026-12-09T20:29:18Z",
+          "url": "https://github.com/funkelab/funlib.persistence/commit/2a334f02e58e15c4d2ccc2081405ce839f8991e1"
+        },
+        "date": 1796848247475,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "import funlib.persistence (cold)",
+            "value": 826.519,
+            "range": "± 29.295",
+            "unit": "ms",
+            "extra": "interpreter startup 11.3 ms subtracted; n=10"
+          },
+          {
+            "name": "pytest wall time",
+            "value": 22.298,
             "unit": "s",
             "extra": "`uv run pytest` in the tests job"
           }
