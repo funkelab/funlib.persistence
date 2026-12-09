@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796058635627,
+  "lastUpdate": 1796833447000,
   "repoUrl": "https://github.com/funkelab/funlib.persistence",
   "entries": {
     "funlib.persistence": [
@@ -278,6 +278,41 @@ window.BENCHMARK_DATA = {
           {
             "name": "pytest wall time",
             "value": 11.892,
+            "unit": "s",
+            "extra": "`uv run pytest` in the tests job"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "William Patton",
+            "username": "pattonw",
+            "email": "wllmpttn24@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "37c9e33203198b5f0c0f31b32188ecf1aebda3a5",
+          "message": "Merge pull request #58 from rhoadesScholar/fix/sharded-dask-chunks\n\nChunk the dask view of a sharded array by shard, not by inner chunk",
+          "timestamp": "2026-12-09T16:22:41Z",
+          "url": "https://github.com/funkelab/funlib.persistence/commit/37c9e33203198b5f0c0f31b32188ecf1aebda3a5"
+        },
+        "date": 1796833446686,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "import funlib.persistence (cold)",
+            "value": 836.127,
+            "range": "± 9.081",
+            "unit": "ms",
+            "extra": "interpreter startup 11.6 ms subtracted; n=10"
+          },
+          {
+            "name": "pytest wall time",
+            "value": 20.044,
             "unit": "s",
             "extra": "`uv run pytest` in the tests job"
           }
