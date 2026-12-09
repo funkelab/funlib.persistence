@@ -202,6 +202,46 @@ class SQLGraphDataBase(GraphDataBase):
         """
         pass
 
+    def drop_edges(self) -> None:
+        """Remove every edge with its attributes, keeping the nodes: the
+        edges table is dropped and created again, empty. Not for use inside
+        :meth:`bulk_write_mode`, which expects the table it prepared."""
+        if self.mode == "r":
+            raise RuntimeError("Trying to write to read-only DB")
+        self._drop_edges()
+        self._create_tables()
+        self._commit()
+
+    def drop_node_attr(self, name: str) -> None:
+        """Set one node attribute to NULL on every node: the state of an
+        attribute that was never written. Its column stays (several columns
+        for a ``Vec`` in SQLite), so it can be written again. An attribute
+        the graph does not declare, and the position attribute, raise
+        ``ValueError``."""
+        if name == self.position_attribute:
+            raise ValueError(
+                f"{name!r} is the position attribute: it is part of the nodes "
+                "and is not dropped alone"
+            )
+        if name not in self.node_attrs:
+            raise ValueError(f"unknown node attribute {name!r}")
+        self.__clear(self.nodes_table_name, self._node_attrs_to_columns([name]))
+
+    def drop_edge_attr(self, name: str) -> None:
+        """Set one edge attribute to NULL on every edge: the state of an
+        attribute that was never written. Its column stays, so it can be
+        written again. An attribute the graph does not declare raises
+        ``ValueError``."""
+        if name not in self.edge_attrs:
+            raise ValueError(f"unknown edge attribute {name!r}")
+        self.__clear(self.edges_table_name, self._edge_attrs_to_columns([name]))
+
+    def __clear(self, table: str, columns: list[str]) -> None:
+        if self.mode == "r":
+            raise RuntimeError("Trying to write to read-only DB")
+        setters = ", ".join(f"{column} = NULL" for column in columns)
+        self._update_query(f"UPDATE {table} SET {setters}")
+
     def _node_attrs_to_columns(self, attrs):
         # default: each attribute maps to its own column
         return attrs

@@ -35,6 +35,59 @@ class GraphDataBase(ABC):
     def __getitem__(self, roi) -> Graph:
         return self.read_graph(roi)
 
+    def drop_edges(self) -> None:
+        """
+        Remove every edge and the values of every edge attribute, keeping
+        the nodes and their attributes.
+
+        A stored graph has these parts: its **nodes**, its **edges**, and
+        each **node attribute** and each **edge attribute** by name. The
+        position belongs to the nodes. ``drop_edges``,
+        :meth:`drop_node_attr` and :meth:`drop_edge_attr` each remove one
+        part and leave the others as they are. There is no call that drops
+        the nodes: edges and attributes are stored against the nodes, so
+        dropping the nodes is dropping the graph, which opening it with mode
+        ``"w"`` does.
+
+        A backend that cannot drop a part raises ``NotImplementedError``;
+        this base class does for all three.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot drop its edges")
+
+    def drop_node_attr(self, name: str) -> None:
+        """
+        Remove the values of one node attribute, keeping the nodes, the
+        edges and every other attribute. The graph then reads as if the
+        attribute had never been written, and the attribute can be written
+        again. The position attribute is part of the nodes and is refused.
+
+        Arguments:
+
+            name (``str``):
+
+                The node attribute to drop.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot drop a node attribute alone"
+        )
+
+    def drop_edge_attr(self, name: str) -> None:
+        """
+        Remove the values of one edge attribute, keeping the nodes, the
+        edges and every other attribute. The graph then reads as if the
+        attribute had never been written, and the attribute can be written
+        again.
+
+        Arguments:
+
+            name (``str``):
+
+                The edge attribute to drop.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot drop an edge attribute alone"
+        )
+
     @property
     @abstractmethod
     def node_attrs(self) -> dict[str, AttributeType]:

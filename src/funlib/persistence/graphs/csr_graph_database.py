@@ -78,10 +78,23 @@ class GraphIsReadOnly(RuntimeError):
 @contextmanager
 def _locked(folder: Path) -> Generator[None]:
     """Hold the lock of a directory of arrays: one finalize, or one change
-    of its ``meta.json``, at a time. A second process waits."""
-    with open(folder / "finalize.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    of its ``meta.json``, at a time. A second process waits.
+
+    The process that empties a directory of extra fields removes the lock
+    file while it holds it. One that waited for that file then holds a lock
+    nobody else will ask for, so it asks again, for the file that is there
+    now."""
+    path = folder / "finalize.lock"
+    while True:
+        with open(path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                current = os.stat(path).st_ino == os.fstat(lock.fileno()).st_ino
+            except FileNotFoundError:
+                current = False
+            if current:
+                yield
+                return
 
 
 def _spec(attr_type: AttributeType) -> dict[str, Any]:
@@ -358,7 +371,8 @@ class CSRGraphDataBase(GraphDataBase):
             is to go into.
 
             **The graph is read-only through such a handle.** Writes of
-            edges, of nodes with stored attributes, and ``drop_edges``
+            edges, of nodes with stored attributes, ``drop_edges``,
+            ``drop_edge_attr`` and ``drop_node_attr`` of a stored attribute
             raise :class:`GraphIsReadOnly`; nothing in the graph's
             directory is created, changed or locked. The node writes
             (``write_node_arrays``, ``write_attrs``, ``write_nodes``,
@@ -1435,19 +1449,295 @@ class CSRGraphDataBase(GraphDataBase):
             if not worker and self._bulk_depth == 0:
                 self.finalize()
 
+    def _close_segments(self) -> None:
+        """Close this handle's segments and forget them: its next write
+        starts new ones."""
+        for segment in self._segments.values():
+            segment.close()
+        self._segments = {}
+
     def drop_edges(self) -> None:
-        """Remove every edge, keeping the nodes."""
+        """Remove every edge and with it the values of every edge
+        attribute, keeping the nodes and their attributes. Edges that are
+        written and not merged yet (segments) are removed too. The arrays
+        are built again without edges, under the lock :meth:`finalize`
+        holds, so the files of the edges and of the edge attributes stay,
+        emptied. As for a finalize: drop when the writers are done."""
         if self.mode == "r":
             raise RuntimeError("Trying to write to read-only DB")
         self._refuse("cannot drop edges")
-        for path in self._pending():
-            if path.name.startswith("edges-"):
-                path.unlink()
-        arrays = self._open_arrays()
-        if arrays is None or self.meta["num_edges"] == 0:
+        self._close_segments()
+        with _locked(self.path):
+            for path in self._pending():
+                if path.name.startswith("edges-"):
+                    path.unlink(missing_ok=True)
+            self._arrays = None
+            arrays = self._open_arrays()
+            if arrays is None or self.meta["num_edges"] == 0:
+                return
+            nodes = {
+                k: np.asarray(arrays[f"node_{k}"]) for k in self.meta["node_attrs"]
+            }
+            self._build(np.asarray(arrays["ids"]), nodes, None, sort_nodes=False)
+
+    def drop_node_attr(self, name: str) -> None:
+        """Remove the values of one node attribute, keeping the nodes, the
+        edges and every other attribute. The graph then reads as if the
+        attribute had never been written, and it can be written again.
+
+        An attribute **the graph stores** stays declared, as it was when the
+        graph was created: its array is written again with every value
+        missing (NaN, or 0 for an integer or a bool) and keeps its size on
+        disk. Writes that are not merged yet are merged first, so the drop
+        is a finalize that leaves the attribute out, with the cost and the
+        lock of one. Through a handle with ``extra_fields`` this raises
+        :class:`GraphIsReadOnly`.
+
+        An attribute **of an extra directory** is removed with its
+        declaration, as the first write created it: its array is deleted,
+        the unmerged writes of it are taken out of the directory's segments,
+        and its name leaves the directory's ``meta.json``, all under the
+        directory's lock. The next write that names it creates it again,
+        with whatever type it then has. When it was the last attribute of
+        the directory, every file of the directory is removed and the
+        directory is left empty. An attribute that none of
+        the open directories holds was never written: nothing is done.
+
+        The position attribute is part of the nodes and raises
+        ``ValueError``, as does a name that is unknown to a graph opened
+        without ``extra_fields``. As for a finalize: drop when the writers
+        are done."""
+        if self.mode == "r":
+            raise RuntimeError("Trying to write to read-only DB")
+        if name == self.position_attribute:
+            raise ValueError(
+                f"{name!r} is the position attribute: it is part of the nodes "
+                "and is not dropped alone"
+            )
+        if name in self.meta["node_attrs"]:
+            self._refuse(f"cannot drop the node attribute {name!r}")
+            self._drop_stored("node", name)
             return
-        nodes = {k: np.asarray(arrays[f"node_{k}"]) for k in self.meta["node_attrs"]}
-        self._build(np.asarray(arrays["ids"]), nodes, None, sort_nodes=False)
+        if not self._extra_dirs:
+            raise ValueError(f"unknown node attribute {name!r}")
+        self._close_segments()
+        for extra in self._extra_dirs:
+            self._drop_extra(extra, name)
+        self._map_extra_fields()
+        self._arrays = None
+
+    def drop_edge_attr(self, name: str) -> None:
+        """Remove the values of one edge attribute, keeping the nodes, the
+        edges and every other attribute. The attribute stays declared: its
+        array is written again with every value missing (NaN, or 0 for an
+        integer or a bool) and keeps its size on disk, so the graph reads
+        as if the attribute had never been written and it can be written
+        again. Writes that are not merged yet are merged first, so the drop
+        is a finalize that leaves the attribute out, with the cost and the
+        lock of one. As for a finalize: drop when the writers are done."""
+        if self.mode == "r":
+            raise RuntimeError("Trying to write to read-only DB")
+        self._refuse(f"cannot drop the edge attribute {name!r}")
+        if name not in self.meta["edge_attrs"]:
+            raise ValueError(f"unknown edge attribute {name!r}")
+        self._drop_stored("edge", name)
+
+    def _drop_stored(self, kind: str, name: str) -> None:
+        self._close_segments()
+        with _locked(self.path):
+            self._rebuild(self._pending(), without=(kind, name))
+
+    def _drop_extra(self, extra: _ExtraFields, name: str) -> None:
+        """Remove one attribute from a directory of extra fields."""
+        if not (extra.path / "meta.json").exists():
+            return
+        with _locked(extra.path):
+            extra.reload()
+            if extra.meta is None or name not in extra.meta["node_attrs"]:
+                return  # another process dropped it first
+            if len(extra.meta["node_attrs"]) == 1:
+                # the last attribute: every file goes, the lock file last.
+                # The segments of a directory hold its attributes only
+                stale = [
+                    extra.path / "meta.json",
+                    *extra.path.glob("node_*-*.npy"),
+                    *extra.pending(),
+                    extra.path / "finalize.lock",
+                ]
+                extra.meta = None
+            else:
+                self._strip_segments(extra.pending(), name)
+                del extra.meta["node_attrs"][name]
+                file = extra.meta["arrays"].pop(name, None)
+                extra.write()
+                stale = [] if file is None else [extra.path / file]
+            for path in stale:
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _strip_segments(paths: list[Path], name: str) -> None:
+        """Write the segments again without the field ``name``. A record
+        that carried nothing else is left out."""
+        for path in paths:
+            batches = _Segment.read(path)
+            if not any(name in (batch.dtype.names or ()) for batch in batches):
+                continue
+            tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}")
+            kept = False
+            with open(tmp, "wb") as file:
+                for batch in batches:
+                    names = [n for n in batch.dtype.names or () if n != name]
+                    if len(names) == 1:
+                        continue  # the id alone
+                    records = np.empty(
+                        len(batch), dtype=[(n, batch.dtype[n]) for n in names]
+                    )
+                    for n in names:
+                        records[n] = batch[n]
+                    np.save(file, records, allow_pickle=False)
+                    kept = True
+            if kept:
+                os.replace(tmp, path)
+            else:
+                tmp.unlink()
+                path.unlink(missing_ok=True)
+
+    # -- parts --------------------------------------------------------------
+
+    def _stored(self) -> tuple[dict[str, Any], list[_ExtraFields]]:
+        """What is on disk now, read for this call: the graph's metadata
+        and that of each extra directory. The handle keeps what it loaded."""
+        meta = json.loads((self.path / "meta.json").read_text())
+        return meta, [_ExtraFields(extra.path) for extra in self._extra_dirs]
+
+    def parts(self) -> list[tuple[str, str | None]]:
+        """The parts of the graph: ``("nodes", None)``, ``("edges", None)``,
+        ``("node_attr", name)`` for every node attribute but the position
+        (those the graph stores, then those of the ``extra_fields`` this
+        handle was opened with) and ``("edge_attr", name)`` for every edge
+        attribute. Each is an argument list of :meth:`part_paths`.
+
+        A part is listed when the graph declares it, whether or not
+        anything is stored for it yet."""
+        meta, extras = self._stored()
+        position = meta["position_attribute"]
+        node_attrs = [k for k in meta["node_attrs"] if k != position]
+        for extra in extras:
+            if extra.meta is not None:
+                node_attrs += list(extra.meta["node_attrs"])
+        return [
+            ("nodes", None),
+            ("edges", None),
+            *(("node_attr", k) for k in node_attrs),
+            *(("edge_attr", k) for k in meta["edge_attrs"]),
+        ]
+
+    def part_paths(self, part: str, name: str | None = None) -> list[Path]:
+        """The files that hold one part of the graph now. ``part`` is
+        ``"nodes"``, ``"edges"``, ``"node_attr"`` or ``"edge_attr"``; the
+        last two take the ``name`` of the attribute. Files only, no
+        directories: the size of a part is the sum of their sizes, which
+        this library leaves to the caller.
+
+        Every file of the graph's directory, and of the directories of
+        ``extra_fields`` this handle was opened with, belongs to exactly
+        one part, apart from the unmerged writes that
+        :meth:`pending_paths` lists:
+
+        ``"nodes"``
+            ``meta.json`` and ``finalize.lock`` of the graph's directory,
+            and the arrays ``ids``, ``cell_keys``, ``cell_start`` and that
+            of the position attribute.
+        ``"edges"``
+            The arrays ``indptr`` and ``nbr``. They are there once the
+            graph is finalized, with or without edges.
+        ``"node_attr"``, in the graph
+            The array of the attribute. It is there for every attribute
+            the graph declares, written or not.
+        ``"node_attr"``, in a directory of extra fields
+            The array of the attribute, once a finalize has written it.
+            The directory's own ``meta.json`` and ``finalize.lock`` belong
+            to the first attribute its ``meta.json`` declares, so an
+            attribute alone in a directory owns all of it.
+        ``"edge_attr"``
+            The array of the attribute.
+
+        A part that stores nothing has no files: every part but the nodes
+        before the first finalize, and an extra attribute that is declared
+        and not finalized. An attribute is never part of the nodes or of
+        the edges: the nodes with two attributes are three parts.
+
+        The answer is read from disk for each call, so it is that of the
+        last finalize, whoever ran it. A finalize or a drop that runs
+        meanwhile replaces the files: ask when the writers are done.
+        Arrays that a killed finalize left behind belong to no part.
+
+        Raises ``ValueError`` for the position attribute, which is part of
+        the nodes, and for an attribute the graph does not declare, unless
+        the handle has ``extra_fields``: a node attribute that none of its
+        directories holds was not written yet and has no files."""
+        meta, extras = self._stored()
+        if part not in ("nodes", "edges", "node_attr", "edge_attr"):
+            raise ValueError(
+                f"part is {part!r}; it is one of 'nodes', 'edges', 'node_attr', "
+                "'edge_attr'"
+            )
+        if (name is None) != (part in ("nodes", "edges")):
+            raise ValueError(
+                f"part {part!r} was given with name {name!r}: 'node_attr' and "
+                "'edge_attr' take the name of an attribute, 'nodes' and "
+                "'edges' none"
+            )
+        position = meta["position_attribute"]
+
+        def arrays(*names: str) -> list[Path]:
+            if meta["generation"] is None:
+                return []
+            return [self.path / meta["generation"] / f"{n}.npy" for n in names]
+
+        def present(folder: Path) -> list[Path]:
+            files = [folder / "meta.json", folder / "finalize.lock"]
+            return [file for file in files if file.exists()]
+
+        if part == "nodes":
+            return present(self.path) + arrays(
+                "ids", "cell_keys", "cell_start", f"node_{position}"
+            )
+        if part == "edges":
+            return arrays("indptr", "nbr")
+        if part == "edge_attr":
+            if name not in meta["edge_attrs"]:
+                raise ValueError(f"unknown edge attribute {name!r}")
+            return arrays(f"edge_{name}")
+        if name == position:
+            raise ValueError(
+                f"{name!r} is the position attribute: it is part of the nodes"
+            )
+        if name in meta["node_attrs"]:
+            return arrays(f"node_{name}")
+        for extra in extras:
+            if extra.meta is None or name not in extra.meta["node_attrs"]:
+                continue
+            first = next(iter(extra.meta["node_attrs"])) == name
+            file = extra.meta["arrays"].get(name)
+            return (present(extra.path) if first else []) + (
+                [] if file is None else [extra.path / file]
+            )
+        if not extras:
+            raise ValueError(f"unknown node attribute {name!r}")
+        return []
+
+    def pending_paths(self) -> list[Path]:
+        """The segment files: writes that no finalize has merged into the
+        arrays yet, in the graph's directory and in the directories of
+        ``extra_fields`` this handle was opened with. A segment holds the
+        records of one handle as they were written, nodes or edges with
+        several attributes together, so it belongs to no part until
+        :meth:`finalize` merges it; then this is empty."""
+        paths = self._pending()
+        for extra in self._extra_dirs:
+            paths += extra.pending()
+        return paths
 
     # -- finalize -----------------------------------------------------------
 
@@ -1529,9 +1819,7 @@ class CSRGraphDataBase(GraphDataBase):
         that were written, and leaves the graph alone."""
         if self.mode == "r":
             raise RuntimeError("Trying to write to read-only DB")
-        for segment in self._segments.values():
-            segment.close()
-        self._segments = {}
+        self._close_segments()
         # one finalize at a time: a second process waits, then finds the
         # segments the first one merged gone
         if self._extra_dirs:
@@ -1559,10 +1847,19 @@ class CSRGraphDataBase(GraphDataBase):
 
     def _finalize(self) -> None:
         paths = self._pending()
-        if not paths:
-            return
+        if paths:
+            self._rebuild(paths)
+
+    def _rebuild(
+        self, paths: list[Path], without: tuple[str, str] | None = None
+    ) -> None:
+        """Merge the segments ``paths`` into a new set of arrays.
+        ``without`` names an attribute, ``("node", name)`` or
+        ``("edge", name)``, that is left with every value missing."""
         self._arrays = None
         arrays = self._open_arrays()
+        if arrays is None and not paths:
+            return  # nothing was ever written
         node_batches = self._batches("nodes", paths)
         edge_batches = self._batches("edges", paths)
 
@@ -1588,6 +1885,12 @@ class CSRGraphDataBase(GraphDataBase):
         edges = None
         if existing is not None or edge_batches:
             edges = self._merge("edge", ["u", "v"], existing, edge_batches)
+        if without is not None:
+            kind, name = without
+            held = nodes if kind == "node" else edges[1] if edges else {}
+            if name in held:
+                dtype = held[name].dtype
+                held[name] = np.full(held[name].shape, _missing(dtype), dtype=dtype)
         self._build(ids, nodes, edges, sort_nodes)
         for path in paths:
             path.unlink(missing_ok=True)

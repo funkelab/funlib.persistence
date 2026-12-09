@@ -642,3 +642,172 @@ def test_edge_ends_is_the_rule_of_read_edges_on_any_region(filled, fetch_on_v):
 def test_an_unknown_edge_ends_is_refused(tmp_path):
     with pytest.raises(ValueError, match="edge_ends is 'v'; it is one of"):
         chain(tmp_path).read_arrays(edge_ends="v")
+
+
+def files_under(*folders):
+    return sorted(p for folder in folders for p in folder.rglob("*") if p.is_file())
+
+
+def part_files(db):
+    """The files of every part of a graph and its unmerged writes, none of
+    them named twice."""
+    paths = [p for part in db.parts() for p in db.part_paths(*part)]
+    paths += db.pending_paths()
+    assert len(paths) == len(set(paths))
+    return sorted(paths)
+
+
+def names(paths):
+    return sorted(p.name for p in paths)
+
+
+@pytest.mark.parametrize(
+    "node_attrs, edge_attrs",
+    [
+        ({}, {}),
+        (
+            {"size": "int64", "embedding": Vec("float32", 4), "unwritten": float},
+            {"adj": "float32", "offset": Vec("float32", 3), "unwritten": float},
+        ),
+    ],
+    ids=["plain", "attributes"],
+)
+def test_the_parts_of_a_graph_are_all_of_its_files(tmp_path, node_attrs, edge_attrs):
+    ids, pos, size, u, v, adj, _ = random_graph(n=50, m=120)
+    values = {
+        "size": size,
+        "embedding": np.ones((len(ids), 4), np.float32),
+        "adj": adj,
+        "offset": np.ones((len(u), 3), np.float32),
+    }
+    path = tmp_path / "g.csr"
+    db = CSRGraphDataBase(
+        path,
+        mode="w",
+        node_attrs={"position": Vec(float, 3), **node_attrs},
+        edge_attrs=edge_attrs,
+        cell_size=40.0,
+    )
+    attributes = [("node_attr", k) for k in node_attrs]
+    attributes += [("edge_attr", k) for k in edge_attrs]
+    assert db.parts() == [("nodes", None), ("edges", None), *attributes]
+    with db.bulk_write_mode():
+        db.write_node_arrays(
+            ids, position=pos, **{k: values[k] for k in node_attrs if k in values}
+        )
+        db.write_edge_arrays(u, v, **{k: values[k] for k in edge_attrs if k in values})
+        # not finalized: the graph is its metadata, owned by the nodes, and
+        # the segments, which are no part
+        assert names(db.pending_paths()) == names((path / "segments").iterdir())
+        assert len(db.pending_paths()) == 2
+        assert names(db.part_paths("nodes")) == ["meta.json"]
+        assert all(db.part_paths(*part) == [] for part in db.parts()[1:])
+        assert part_files(db) == files_under(path)
+    assert db.pending_paths() == []
+    assert part_files(db) == files_under(path)
+    assert names(db.part_paths("nodes")) == [
+        "cell_keys.npy",
+        "cell_start.npy",
+        "finalize.lock",
+        "ids.npy",
+        "meta.json",
+        "node_position.npy",
+    ]
+    assert names(db.part_paths("edges")) == ["indptr.npy", "nbr.npy"]
+    for part, name in attributes:
+        # one array each, written or not, a vector or not
+        assert names(db.part_paths(part, name)) == [f"{part[:4]}_{name}.npy"]
+    # a handle that was open before the finalize of another one answers alike
+    assert part_files(CSRGraphDataBase(path)) == part_files(db)
+    for arguments, match in [
+        (("node_attr", "position"), "part of the nodes"),
+        (("node_attr", "nope"), "unknown node attribute"),
+        (("edge_attr", "nope"), "unknown edge attribute"),
+        (("nodes", "size"), "take the name"),
+        (("node_attr",), "take the name"),
+        (("attributes",), "one of 'nodes'"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            db.part_paths(*arguments)
+
+
+def assert_same_graph(db, want):
+    """Both read the same arrays, missing values included."""
+    for got, expected in zip(db.read_arrays(), want.read_arrays(), strict=True):
+        assert sorted(got) == sorted(expected)
+        for name in got:
+            np.testing.assert_array_equal(got[name], expected[name], err_msg=name)
+
+
+def test_a_dropped_attribute_reads_as_if_it_was_never_written(tmp_path):
+    ids, pos, size, u, v, adj, lr = random_graph(n=200, m=600)
+    embedding = np.arange(len(ids) * 2, dtype=np.float32).reshape(-1, 2)
+    node_attrs = {**NODE_ATTRS, "embedding": Vec("float32", 2)}
+    nodes = {"position": pos, "size": size, "embedding": embedding}
+    edges = {"adj": adj, "lr": lr}
+
+    def build(name, without=()):
+        db = CSRGraphDataBase(
+            tmp_path / name,
+            mode="w",
+            node_attrs=node_attrs,
+            edge_attrs=EDGE_ATTRS,
+            cell_size=40.0,
+        )
+        with db.bulk_write_mode():
+            db.write_node_arrays(
+                ids, **{k: a for k, a in nodes.items() if k not in without}
+            )
+            db.write_edge_arrays(
+                u, v, **{k: a for k, a in edges.items() if k not in without}
+            )
+        return db
+
+    full = build("full.csr")
+    db = build("g.csr")
+    # a vector and an integer attribute of the nodes, with nothing unmerged
+    db.drop_node_attr("embedding")
+    assert_same_graph(db, build("no-embedding.csr", without=["embedding"]))
+    db.drop_node_attr("size")
+    assert_same_graph(db, build("no-node-attrs.csr", without=["embedding", "size"]))
+    assert db.node_attrs == full.node_attrs  # still declared, so written again
+    db.write_node_arrays(ids, position=pos, size=size, embedding=embedding)
+    assert_same_graph(db, full)
+    # an edge attribute, among writes that are not merged yet: those are
+    # merged, the attribute is left out of them too
+    with db.bulk_write_mode():
+        db.write_edge_arrays(u[:10], v[:10], adj=adj[:10] + 1, lr=lr[:10])
+        db.drop_edge_attr("adj")
+        assert db.pending_paths() == []
+    assert db.num_edges == len(u)
+    assert_same_graph(db, build("no-adj.csr", without=["adj"]))
+    assert part_files(db) == files_under(tmp_path / "g.csr")
+    db.write_edge_arrays(u, v, adj=adj)
+    assert_same_graph(db, full)
+
+    with pytest.raises(ValueError, match="part of the nodes"):
+        db.drop_node_attr("position")
+    with pytest.raises(ValueError, match="unknown node attribute"):
+        db.drop_node_attr("nope")
+    with pytest.raises(ValueError, match="unknown edge attribute"):
+        db.drop_edge_attr("nope")
+    reader = CSRGraphDataBase(tmp_path / "g.csr")
+    for drop in (
+        lambda: reader.drop_node_attr("size"),
+        lambda: reader.drop_edge_attr("lr"),
+    ):
+        with pytest.raises(RuntimeError, match="read-only DB"):
+            drop()
+    assert_same_graph(reader, full)
+
+
+def test_edges_written_after_drop_edges_in_one_bulk_write_are_kept(tmp_path):
+    ids, pos, size, u, v, adj, lr = random_graph(n=50, m=120)
+    db = create(tmp_path / "g.csr")
+    with db.bulk_write_mode():
+        db.write_node_arrays(ids, position=pos, size=size)
+        db.write_edge_arrays(u, v, adj=adj)
+        db.drop_edges()
+        db.write_edge_arrays(u[:7], v[:7], lr=lr[:7])
+    assert db.num_nodes == len(ids) and db.num_edges == 7
+    assert np.isnan(db.read_arrays()[1]["adj"]).all()

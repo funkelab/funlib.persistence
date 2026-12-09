@@ -745,6 +745,9 @@ def test_write_attrs_roi_limits_the_update(provider_factory):
         lambda provider, graph: provider.bulk_write_edges(graph.nodes, graph.edges),
         lambda provider, graph: provider.update_nodes(graph.nodes),
         lambda provider, graph: provider.update_edges(graph.nodes, graph.edges),
+        lambda provider, graph: provider.drop_edges(),
+        lambda provider, graph: provider.drop_node_attr("score"),
+        lambda provider, graph: provider.drop_edge_attr("score"),
     ],
     ids=[
         "write_nodes",
@@ -753,6 +756,9 @@ def test_write_attrs_roi_limits_the_update(provider_factory):
         "bulk_write_edges",
         "update_nodes",
         "update_edges",
+        "drop_edges",
+        "drop_node_attr",
+        "drop_edge_attr",
     ],
 )
 def test_mode_r_refuses_writes(provider_factory, write):
@@ -810,3 +816,89 @@ def test_read_graph_without_edges(provider_factory):
         result = provider.read_graph(read_edges=False)
         assert sorted(result.nodes()) == [1, 2, 3]
         assert list(result.edges()) == []
+
+
+def _embedded_graph():
+    graph = nx.Graph()
+    graph.add_node(1, position=(1, 1, 1), embedding=(0.5, 1.5), score=0.25)
+    graph.add_node(2, position=(2, 2, 2), embedding=(2.5, 3.5), score=0.75)
+    graph.add_node(3, position=(3, 3, 3), embedding=(4.5, 5.5), score=1.25)
+    graph.add_edge(1, 2, a=10, b=20)
+    graph.add_edge(2, 3, a=11, b=21)
+    return graph
+
+
+EMBEDDED = dict(
+    node_attrs={"position": Vec(float, 3), "embedding": Vec(float, 2), "score": float},
+    edge_attrs={"a": int, "b": int},
+)
+
+
+def _contents(provider):
+    graph = provider.read_graph()
+    nodes = {n: {k: _plain(v) for k, v in d.items()} for n, d in graph.nodes.items()}
+    return nodes, {frozenset(e): d for e, d in graph.edges.items()}
+
+
+def _plain(value):
+    return tuple(value) if isinstance(value, list | tuple) else value
+
+
+def test_drop_edges_keeps_the_nodes(provider_factory, write_method):
+    graph = _embedded_graph()
+    with provider_factory("w", **EMBEDDED) as provider:
+        _write_graph(provider, graph, write_method)
+        nodes, edges = _contents(provider)
+        provider.drop_edges()
+        assert _contents(provider) == (nodes, {})
+    with provider_factory("r+") as provider:
+        assert _contents(provider) == (nodes, {})
+        _write_edges(provider, graph.nodes, graph.edges, write_method)
+        assert _contents(provider) == (nodes, edges)
+
+
+def test_a_dropped_attribute_reads_as_if_it_was_never_written(provider_factory):
+    graph = _embedded_graph()
+    with provider_factory("w", **EMBEDDED) as provider:
+        provider.write_graph(graph, node_attrs=["position", "score"])
+        without_embedding = _contents(provider)
+    with provider_factory("w", **EMBEDDED) as provider:
+        provider.write_graph(graph, node_attrs=["position"], edge_attrs=["b"])
+        without_any = _contents(provider)
+    with provider_factory("w", **EMBEDDED) as provider:
+        provider.write_graph(graph)
+        full = _contents(provider)
+        # a vector, which SQLite keeps in several columns
+        provider.drop_node_attr("embedding")
+        assert _contents(provider) == without_embedding
+        provider.drop_node_attr("score")
+        provider.drop_edge_attr("a")
+        assert _contents(provider) == without_any
+        with pytest.raises(ValueError, match="part of the nodes"):
+            provider.drop_node_attr("position")
+        with pytest.raises(ValueError, match="unknown node attribute"):
+            provider.drop_node_attr("a")
+        with pytest.raises(ValueError, match="unknown edge attribute"):
+            provider.drop_edge_attr("score")
+    with provider_factory("r+") as provider:
+        assert _contents(provider) == without_any
+        provider.write_attrs(graph, node_attrs=["embedding", "score"], edge_attrs=["a"])
+        assert _contents(provider) == full
+
+
+def test_sqlite_paths_are_the_files_of_the_database(tmp_path):
+    folder = tmp_path / "db"
+    folder.mkdir()
+    provider = SQLiteGraphDataBase(
+        folder / "graph.db",
+        position_attribute="position",
+        mode="w",
+        node_attrs={"position": Vec(float, 3)},
+    )
+    with provider.bulk_write_mode():  # write-ahead log: -wal and -shm files
+        provider.bulk_write_graph(_path_graph(), node_attrs=["position"])
+        assert sorted(provider.paths()) == sorted(folder.iterdir())
+        assert len(provider.paths()) == 4
+    provider.close()
+    assert sorted(provider.paths()) == sorted(folder.iterdir())
+    assert {folder / "graph.db", folder / "graph-meta.json"} <= set(provider.paths())

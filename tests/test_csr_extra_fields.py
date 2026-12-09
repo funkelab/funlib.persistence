@@ -468,6 +468,7 @@ def test_the_graph_is_read_only_through_a_handle_with_extra_fields(tmp_path):
         lambda: db.write_attrs(graph, edge_attrs=["weight"]),
         lambda: db.write_attrs(graph, node_attrs=["position"]),
         lambda: db.drop_edges(),
+        lambda: db.drop_edge_attr("weight"),
     ]
     for write in refused:
         with pytest.raises(GraphIsReadOnly, match="read-only through a handle"):
@@ -914,3 +915,125 @@ def test_a_graph_without_nodes_takes_extra_fields(tmp_path):
         extended.write_node_arrays(
             np.array([1], dtype=np.uint64), vec=np.zeros((1, 3), np.float32)
         )
+
+
+def files_under(*folders):
+    return sorted(p for folder in folders for p in folder.rglob("*") if p.is_file())
+
+
+def part_files(db):
+    """The files of every part of a graph and its unmerged writes, none of
+    them named twice."""
+    paths = [p for part in db.parts() for p in db.part_paths(*part)]
+    paths += db.pending_paths()
+    assert len(paths) == len(set(paths))
+    return sorted(paths)
+
+
+def with_extra_fields(tmp_path, *folders, mode="r+"):
+    return CSRGraphDataBase(
+        tmp_path / "g.csr", mode=mode, extra_fields=[tmp_path / f for f in folders]
+    )
+
+
+def test_extra_attributes_are_parts_with_the_files_of_their_directory(tmp_path):
+    ids, _ = make_graph(tmp_path / "g.csr")
+    graph, alone, shared = (tmp_path / f for f in ("g.csr", "alone", "shared"))
+    label, score = np.arange(N, dtype=np.int32), np.arange(N, dtype=np.float64)
+    db = with_extra_fields(tmp_path, "alone")
+    with db.bulk_write_mode():
+        db.write_node_arrays(ids, vec=vec_of(ids))
+        # declared, not finalized: the directory's metadata is the
+        # attribute's, its segment is no part
+        assert sorted(p.name for p in db.part_paths("node_attr", "vec")) == [
+            "finalize.lock",
+            "meta.json",
+        ]
+        assert db.pending_paths() == list((alone / "segments").iterdir())
+        assert part_files(db) == files_under(graph, alone)
+    # alone in its directory, an attribute owns all of it
+    assert sorted(db.part_paths("node_attr", "vec")) == files_under(alone)
+    db = with_extra_fields(tmp_path, "shared")
+    db.write_node_arrays(ids, label=label, score=score)
+
+    db = with_extra_fields(tmp_path, "alone", "shared", mode="r")
+    assert db.parts() == [
+        ("nodes", None),
+        ("edges", None),
+        ("node_attr", "vec"),
+        ("node_attr", "label"),
+        ("node_attr", "score"),
+        ("edge_attr", "weight"),
+    ]
+    assert part_files(db) == files_under(graph, alone, shared)
+    # the metadata of a shared directory belongs to its first attribute
+    held = json.loads((shared / "meta.json").read_text())["arrays"]
+    assert sorted(p.name for p in db.part_paths("node_attr", "label")) == [
+        "finalize.lock",
+        "meta.json",
+        held["label"],
+    ]
+    assert db.part_paths("node_attr", "score") == [shared / held["score"]]
+    # the graph's own parts are those of a handle without extra fields
+    plain = CSRGraphDataBase(graph)
+    assert part_files(plain) == files_under(graph)
+    assert db.part_paths("nodes") == plain.part_paths("nodes")
+    # not written yet: no files, where a graph without extra fields refuses
+    assert db.part_paths("node_attr", "later") == []
+    with pytest.raises(ValueError, match="unknown node attribute"):
+        plain.part_paths("node_attr", "later")
+
+
+def test_a_dropped_extra_attribute_was_never_written(tmp_path):
+    ids, _ = make_graph(tmp_path / "g.csr")
+    graph, alone, shared = (tmp_path / f for f in ("g.csr", "alone", "shared"))
+    label, score = np.arange(N, dtype=np.int32), np.arange(N, dtype=np.float64)
+    with_extra_fields(tmp_path, "alone").write_node_arrays(ids, vec=vec_of(ids))
+    db = with_extra_fields(tmp_path, "shared")
+    db.write_node_arrays(ids[10:], label=label[10:], score=score[10:])
+    before = snapshot(graph)
+
+    # one of two attributes of a directory, with writes of both unmerged
+    with db.bulk_write_mode():
+        db.write_node_arrays(ids[:10], label=label[:10], score=score[:10])
+        db.write_node_arrays(ids[:10], score=score[:10])
+        db.drop_node_attr("score")
+        assert len(db.pending_paths()) == 1
+        assert part_files(db) == files_under(graph, shared)
+    assert sorted(db.node_attrs) == ["label", "position"]
+    assert CSRGraphDataBase.stored_extra_fields(shared) == {"label": "int32"}
+    assert by_id(db.read_arrays()[0], "label") == dict(
+        zip(ids.tolist(), label.tolist(), strict=True)
+    )
+    assert part_files(db) == files_under(graph, shared)
+    assert len(files_under(shared)) == 3  # meta.json, finalize.lock, label
+    # created again by the next write, with the type that one has
+    db.write_node_arrays(ids, score=vec_of(ids))
+    assert db.node_attrs["score"] == Vec("float32", 3)
+    np.testing.assert_array_equal(
+        with_extra_fields(tmp_path, "shared", mode="r").read_arrays()[0]["score"],
+        vec_of(db.read_arrays()[0]["id"]),
+    )
+
+    # the last attribute of a directory leaves the directory empty
+    both = with_extra_fields(tmp_path, "alone", "shared")
+    both.drop_node_attr("vec")
+    assert files_under(alone) == []
+    assert sorted(both.node_attrs) == ["label", "position", "score"]
+    both.drop_node_attr("vec")  # not there: nothing to do
+    both.drop_node_attr("label")
+    both.drop_node_attr("score")
+    assert files_under(shared) == []
+    assert sorted(both.node_attrs) == ["position"]
+    assert both.parts() == CSRGraphDataBase(graph).parts()
+    assert snapshot(graph) == before
+    with pytest.raises(ValueError, match="holds no extra node attributes"):
+        with_extra_fields(tmp_path, "alone", mode="r")
+    db = with_extra_fields(tmp_path, "alone")
+    db.write_node_arrays(ids, vec=vec_of(ids))
+    assert part_files(db) == files_under(graph, alone)
+
+    with pytest.raises(RuntimeError, match="read-only DB"):
+        with_extra_fields(tmp_path, "alone", mode="r").drop_node_attr("vec")
+    with pytest.raises(ValueError, match="part of the nodes"):
+        db.drop_node_attr("position")
