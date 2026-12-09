@@ -213,7 +213,7 @@ class Array(Freezable):
         )
 
     def _dask_chunk_shape(self) -> Coordinate:
-        return Coordinate(self.data.chunksize)  # ty: ignore[unresolved-attribute]
+        return Coordinate(self.data.chunksize)  # ty: ignore[missing-union-attribute]
 
     def _keeps_chunk_grid(self, lazy_op) -> bool:
         """Whether a lazy op leaves this view's chunks on the stored chunk grid:

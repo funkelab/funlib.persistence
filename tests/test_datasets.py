@@ -864,7 +864,7 @@ def test_scheduler_is_passed_through_open_ds_and_prepare_ds(tmp_path, scheduler)
 
 
 def _dask_chunks(array: Array) -> Coordinate:
-    return Coordinate(array.data.chunksize)  # ty: ignore[unresolved-attribute]
+    return Coordinate(array.data.chunksize)  # ty: ignore[missing-union-attribute]
 
 
 @pytest.mark.parametrize("store", SHARDED_STORES)
