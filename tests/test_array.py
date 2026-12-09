@@ -597,3 +597,30 @@ def test_strict_metadata_requires_every_field(missing):
 
     with pytest.raises(ValueError, match="requires all metadata attributes"):
         Array(np.zeros((4, 4)), strict_metadata=True, **given)
+
+
+class _BlockChunked:
+    """An array that is not a dask array but reports dask-style ``chunks``, a
+    tuple of block sizes per axis, as an xarray ``DataArray`` over dask does."""
+
+    def __init__(self, data: da.Array):
+        self._data = data
+        self.shape = data.shape
+        self.dtype = data.dtype
+        self.ndim = data.ndim
+        self.chunks = data.chunks
+
+    def __getitem__(self, key):
+        return np.asarray(self._data[key])
+
+
+def test_per_axis_block_sizes_are_not_a_stored_chunking():
+    source = _BlockChunked(da.zeros((8, 8), chunks=(4, 4)))
+    assert source.chunks == ((4, 4), (4, 4))
+
+    array = Array(source, (0, 0), (1, 1))
+
+    # no stored layout is recorded, so both shapes are the dask view's own
+    view_chunks = Coordinate(blocks[0] for blocks in array.data.chunks)
+    assert array.chunk_shape == view_chunks
+    assert array.inner_chunk_shape == view_chunks
