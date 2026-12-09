@@ -176,7 +176,8 @@ are written into the directory that holds them.
 
 **The graph is read-only through such a handle.** Nothing in the graph's
 directory is created, changed or locked. Writing edges, writing nodes with
-stored attributes, and `drop_edges` raise `GraphIsReadOnly`. The node
+stored attributes, `drop_edges`, `drop_edge_attr` and `drop_node_attr` of a
+stored attribute raise `GraphIsReadOnly`. The node
 writes (`write_node_arrays`, `write_attrs`, `write_nodes`,
 `bulk_write_nodes`) take extra attributes only, for nodes that exist, and
 need no position, unless a `roi` is given: then a node with a value to write
@@ -243,3 +244,109 @@ What to know:
 - Finalize holds the node ids and the attributes it rebuilds in memory.
 - A handle sees the arrays of the finalize it last loaded; open the graph
   again to see what another process finalized since.
+
+## The parts of a stored graph
+
+Several tasks often write into one graph: one writes the nodes, another adds
+the edges, a third adds one attribute. To take back what one of them wrote,
+or to measure it, a stored graph is addressed by its parts:
+
+- the **nodes**: ids and positions, and what it takes to have nodes at all;
+- the **edges**: which node is joined to which;
+- each **node attribute**, by name;
+- each **edge attribute**, by name.
+
+An attribute is never part of the nodes or of the edges, so "the nodes with
+attributes `a` and `b`" are three parts. The position attribute is the
+exception: it belongs to the nodes.
+
+### Dropping a part
+
+```python
+db.drop_edges()                  # every edge and edge attribute value; the nodes stay
+db.drop_node_attr("embedding")   # one node attribute
+db.drop_edge_attr("merge_score") # one edge attribute
+```
+
+After `drop_node_attr` or `drop_edge_attr` the graph reads as if the
+attribute had never been written, and the attribute can be written again.
+Nothing else changes. There is no call that drops the nodes: edges and
+attributes are stored against the nodes, so dropping the nodes is dropping
+the graph. Opening it with `mode="w"` does that on every backend.
+
+| | `drop_edges` | `drop_node_attr`, `drop_edge_attr` |
+|---|---|---|
+| `SQLiteGraphDataBase`, `PgSQLGraphDatabase` | the edges table is dropped and created again, empty | the attribute's column is set to NULL on every row (every column of a `Vec` in SQLite); the column stays |
+| `CSRGraphDataBase`, attribute stored in the graph | the arrays are built again without edges; unmerged edge writes are removed | the arrays are built again with every value of the attribute missing (NaN, or 0 for an integer or a bool); the attribute stays declared and its array keeps its size |
+| `CSRGraphDataBase`, attribute in `extra_fields` | refused: `GraphIsReadOnly` | the attribute's array, its unmerged writes and its declaration are removed; the last attribute of a directory leaves the directory empty |
+
+A handle opened in mode `"r"` raises `RuntimeError`. The position attribute
+and an attribute the graph does not declare raise `ValueError`. One case is
+not an error: through a CSR handle with `extra_fields`, a node attribute
+that none of the directories holds was never written, and dropping it does
+nothing. `GraphDataBase` itself raises `NotImplementedError` for all three
+calls, which is what a backend that cannot drop a part does.
+
+What to know:
+
+- An extra attribute is created by the first write that names it, so
+  dropping it removes the declaration too, and the next run may write
+  another type. An attribute stored in a graph (CSR or SQL) is declared when
+  the graph is created and stays declared.
+- A CSR drop takes the lock a finalize takes, on the directory it changes,
+  and a drop of something stored in the graph is a finalize: it merges the
+  unmerged writes, holds the whole graph in memory and writes a new set of
+  arrays. Several drops and finalizes at once run one after the other. Like
+  a finalize, drop when the writers are done: a record appended to a
+  segment while it is being rewritten is lost.
+- A handle that was open during another handle's drop keeps reading the
+  arrays it loaded; open the graph again to see the drop.
+- In SQL, `drop_edges` is not for use inside `bulk_write_mode`, which
+  expects the table and indexes it prepared. In PostgreSQL the calls wait
+  for other open transactions on the table, as any `DROP TABLE` or
+  `UPDATE` does.
+
+### The files of a part
+
+A CSR graph is files, and every file belongs to exactly one part.
+`parts()` lists the parts and `part_paths` names the files of one:
+
+```python
+db = CSRGraphDataBase("fragments.csr", extra_fields="pred/model_a")
+db.parts()
+# [("nodes", None), ("edges", None), ("node_attr", "size"),
+#  ("node_attr", "embedding"), ("edge_attr", "merge_score")]
+db.part_paths("node_attr", "embedding")   # [Path("pred/model_a/meta.json"), ...]
+sum(p.stat().st_size for p in db.part_paths("edges"))
+```
+
+The library returns paths and leaves sizes to the caller. The paths are
+files, never directories, read from disk at each call:
+
+| part | files |
+|---|---|
+| `"nodes"` | `meta.json` and `finalize.lock` of the graph's directory; the arrays `ids`, `cell_keys`, `cell_start` and that of the position |
+| `"edges"` | the arrays `indptr` and `nbr`; present once the graph is finalized, with or without edges |
+| `"node_attr"`, stored in the graph | the attribute's array; present for every declared attribute, written or not |
+| `"node_attr"`, in `extra_fields` | the attribute's array, once a finalize wrote it; the directory's `meta.json` and `finalize.lock` belong to the first attribute its `meta.json` declares, so an attribute alone in a directory owns all of it |
+| `"edge_attr"` | the attribute's array |
+
+Writes that are not merged yet are the exception. A segment file holds the
+records of one handle as they were written, nodes or edges with several
+attributes together, so it belongs to no part until `finalize()` merges it.
+`pending_paths()` lists the segment files; after a finalize it is empty and
+the parts are every file. Before the first finalize only the nodes have
+files, the graph's `meta.json`. The parts of all the graph's files are the
+ones of a handle opened with every `extra_fields` directory; a handle opened
+without them lists the graph's own directory. Arrays that a killed finalize
+left behind belong to no part.
+
+`part_paths` raises `ValueError` for the position attribute and for an
+attribute the graph does not declare. Through a handle with `extra_fields`
+a node attribute that no directory holds has no files and returns `[]`.
+
+A graph in SQL has no files per part: nodes, edges and attributes are
+tables and columns of one database. `SQLiteGraphDataBase.paths()` lists the
+files of the whole database (the database file, its `-wal` and `-shm`
+files while they exist, and `<name>-meta.json`); a PostgreSQL database has
+no files to list.

@@ -51,6 +51,22 @@ class SQLiteGraphDataBase(SQLGraphDataBase):
     def close(self):
         self.con.close()
 
+    def paths(self) -> list[Path]:
+        """The files that hold the database now: the database file, the
+        ``-wal`` and ``-shm`` files SQLite keeps beside it while it uses
+        them, and the ``<name>-meta.json`` file of the graph's metadata.
+
+        Nodes, edges and attributes are tables and columns of the one
+        database file: a part of an SQL graph has no files of its own."""
+        db_file = Path(self.db_file)
+        files = [
+            db_file,
+            db_file.with_name(f"{db_file.name}-wal"),
+            db_file.with_name(f"{db_file.name}-shm"),
+            self.meta_collection,
+        ]
+        return [file for file in files if file.exists()]
+
     @contextmanager
     def bulk_write_mode(self, worker=False, node_writes=True, edge_writes=True):
         prev_sync = self.cur.execute("PRAGMA synchronous").fetchone()[0]
