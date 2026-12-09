@@ -26,7 +26,10 @@ def stored_chunks(data) -> tuple[int, ...] | None:
     if shards is not None:
         return tuple(int(s) for s in shards)
     chunks = getattr(data, "chunks", None)
-    return tuple(int(c) for c in chunks) if chunks is not None else None
+    # a tuple of block sizes per axis (dask-style) chunks a view, it is no stored layout
+    if chunks is None or any(isinstance(c, tuple) for c in chunks):
+        return None
+    return tuple(int(c) for c in chunks)
 
 
 logger = logging.getLogger(__name__)
