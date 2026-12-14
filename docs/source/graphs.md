@@ -99,7 +99,7 @@ values = compute(nodes, edges)[nodes["own"]]
 
 `CSRGraphDataBase.is_database(path)` tells such a directory from any other.
 
-## Values on the nodes of a graph: extra fields
+## Values on the nodes and edges of a graph: extra fields
 
 Values computed on a finished graph, such as an embedding per node, do not
 have to go into the graph's directory. The graph is opened with
@@ -175,9 +175,9 @@ open the graph with the directory it is to go into. Attributes that exist
 are written into the directory that holds them.
 
 **The graph is read-only through such a handle.** Nothing in the graph's
-directory is created, changed or locked. Writing edges, writing nodes with
-stored attributes, `drop_edges`, `drop_edge_attr` and `drop_node_attr` of a
-stored attribute raise `GraphIsReadOnly`. The node
+directory is created, changed or locked. Writing edges, writing values of
+stored attributes, `drop_edges`, and `drop_edge_attr` and `drop_node_attr`
+of a stored attribute raise `GraphIsReadOnly`. The node
 writes (`write_node_arrays`, `write_attrs`, `write_nodes`,
 `bulk_write_nodes`) take extra attributes only, for nodes that exist, and
 need no position, unless a `roi` is given: then a node with a value to write
@@ -203,7 +203,8 @@ ties a directory to one graph. It records the graph's node count, the name
 of the graph's arrays, and a checksum of its node ids in row order, and
 opening it with a graph of another node count, other ids or another row
 order raises `ValueError`. Adding edges to the graph, or building it again
-from the same nodes, keeps the extra fields valid; adding nodes does not.
+from the same nodes, keeps the extra node attributes valid; adding nodes
+does not.
 
 ```
 pred/model_a/meta.json                 version, extends, node_attrs, arrays
@@ -212,6 +213,76 @@ pred/model_a/node_label-<x>.npy        (N,)
 pred/model_a/segments/                 writes not yet in the arrays
 pred/model_a/finalize.lock
 ```
+
+### Values on the edges
+
+A value per edge of a finished graph, such as the affinity a model gives
+each edge, is an extra field as well. `write_edge_arrays(u, v, **attrs)`
+takes the ids of the two ends of each edge, in either order, and one array
+per attribute:
+
+```python
+g = CSRGraphDataBase("fragments.csr", mode="r+", extra_fields="pred/model_a")
+with g.bulk_write_mode():
+    for roi in blocks:
+        nodes, edges = g.read_block(roi, edge_ends="u", edge_attrs=["merge_score"])
+        refined = model(nodes, edges)       # float32, one per edge read
+        g.write_edge_arrays(edges["u"], edges["v"], refined=refined)
+
+g = CSRGraphDataBase("fragments.csr", extra_fields="pred/model_a")
+nodes, edges = g.read_arrays(roi, edge_attrs=["merge_score", "refined"])
+```
+
+Everything said of the node attributes holds, with `edge_attrs` in place of
+`node_attrs`:
+
+- `g.edge_attrs` lists the extra edge attributes after the stored ones, and
+  `read_arrays`, `read_block`, `read_edges` and `read_graph` return them by
+  name; a float one may be named in `step_edges`.
+  `CSRGraphDataBase.stored_extra_edge_fields(path)` tells what a directory
+  holds.
+- The first write that names an attribute creates it, with the dtype and
+  vector size of the values written; later writes have that type or raise
+  `ValueError`. `edge_attrs={"refined": "float32"}` creates one up front in
+  mode `"r+"`, or has the recorded type checked.
+- An attribute the graph itself stores is not written (`GraphIsReadOnly`),
+  and one that the graph stores or two directories hold is refused when the
+  graph is opened. Node and edge attributes are named apart, so one name
+  may be both. `u` and `v` are not names of edge attributes.
+- Each handle appends to a segment of its own, any number of processes
+  write, and `finalize()` merges. An edge written twice keeps its last
+  value. An edge that was never written reads as NaN, or 0 for an integer
+  or a bool.
+- A value for an edge that is not in the graph (two nodes that no edge
+  joins, an end that is not a node) is not left out silently: the finalize
+  raises `ValueError` and changes nothing, as for an id that is not a node.
+- `drop_edge_attr(name)` removes an extra edge attribute as
+  `drop_node_attr` removes an extra node attribute.
+
+The values of edges are written as arrays. The writes that take edges as
+dictionaries (`write_edges`, `bulk_write_edges`, `write_attrs` with
+`edge_attrs`) are writes of the graph and raise `GraphIsReadOnly`.
+
+A directory holds node attributes, edge attributes, or both. The values of
+an edge attribute are stored like those of one the graph stores: in the
+order of the graph's `nbr`, one entry under each end of an edge.
+This ties them to the graph's edges, so a directory that holds an edge
+attribute also records the graph's edge count and a checksum of its edges,
+and opening it with a graph of other edges raises `ValueError`. Building the
+graph again from the same nodes and edges keeps it valid. Adding an edge to
+the graph does not, and the directory is then refused whole, with the node
+attributes it may hold: keep node and edge attributes in directories apart
+where the graph may still get edges.
+
+```
+pred/model_a/meta.json                 version 2; extends with num_edges and
+                                       edges_crc32; edge_attrs, edge_arrays
+pred/model_a/edge_refined-<x>.npy      (2 E,), in the order of the graph's nbr
+```
+
+A directory that holds node attributes only is written as before, as
+version 1, and is read by releases that know no extra edge attributes. The
+first edge attribute makes it version 2, which those releases refuse.
 
 What to know:
 
@@ -237,11 +308,12 @@ What to know:
   that fails does not keep the others from being merged; one error is raised
   as it is, several as an `ExceptionGroup`. A directory with nothing to
   merge, or that does not exist yet, is left alone.
-- A finalize removes `node_<attr>-*.npy` files in the directory that its
+- A finalize removes `node_<attr>-*.npy` and `edge_<attr>-*.npy` files in the directory that its
   `meta.json` does not name, which a finalize that was killed can leave.
 - An error raised inside `bulk_write_mode` is the one that reaches the
   caller; what was written before it is still merged.
-- Finalize holds the node ids and the attributes it rebuilds in memory.
+- Finalize holds the node ids and the attributes it rebuilds in memory; the
+  graph's edges are memory-mapped when values of edges are merged.
 - A handle sees the arrays of the finalize it last loaded; open the graph
   again to see what another process finalized since.
 
@@ -282,9 +354,9 @@ the graph. Opening it with `mode="w"` does that on every backend.
 
 A handle opened in mode `"r"` raises `RuntimeError`. The position attribute
 and an attribute the graph does not declare raise `ValueError`. One case is
-not an error: through a CSR handle with `extra_fields`, a node attribute
-that none of the directories holds was never written, and dropping it does
-nothing. `GraphDataBase` itself raises `NotImplementedError` for all three
+not an error: through a CSR handle with `extra_fields`, a node or edge
+attribute that none of the directories holds was never written, and dropping
+it does nothing. `GraphDataBase` itself raises `NotImplementedError` for all three
 calls, which is what a backend that cannot drop a part does.
 
 What to know:
@@ -329,7 +401,8 @@ files, never directories, read from disk at each call:
 | `"edges"` | the arrays `indptr` and `nbr`; present once the graph is finalized, with or without edges |
 | `"node_attr"`, stored in the graph | the attribute's array; present for every declared attribute, written or not |
 | `"node_attr"`, in `extra_fields` | the attribute's array, once a finalize wrote it; the directory's `meta.json` and `finalize.lock` belong to the first attribute its `meta.json` declares, so an attribute alone in a directory owns all of it |
-| `"edge_attr"` | the attribute's array |
+| `"edge_attr"`, stored in the graph | the attribute's array |
+| `"edge_attr"`, in `extra_fields` | as for a node attribute there; the first attribute of a directory is its first node attribute, or its first edge attribute when it holds none of the nodes |
 
 Writes that are not merged yet are the exception. A segment file holds the
 records of one handle as they were written, nodes or edges with several
@@ -343,7 +416,8 @@ left behind belong to no part.
 
 `part_paths` raises `ValueError` for the position attribute and for an
 attribute the graph does not declare. Through a handle with `extra_fields`
-a node attribute that no directory holds has no files and returns `[]`.
+a node or edge attribute that no directory holds has no files and returns
+`[]`.
 
 A graph in SQL has no files per part: nodes, edges and attributes are
 tables and columns of one database. `SQLiteGraphDataBase.paths()` lists the
