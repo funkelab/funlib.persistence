@@ -19,9 +19,9 @@ handle, so any number of processes can write at once without coordinating.
 arrays; leaving :meth:`CSRGraphDataBase.bulk_write_mode` in the main
 process does that. Reads see the arrays of the last finalize.
 
-Node attributes that are computed on a finished graph (an embedding, a
-label per node) can be kept outside the graph's directory, as *extra
-fields*: see ``extra_fields`` of :class:`CSRGraphDataBase`. They are
+Attributes that are computed on a finished graph (an embedding or a label
+per node, a score per edge) can be kept outside the graph's directory, as
+*extra fields*: see ``extra_fields`` of :class:`CSRGraphDataBase`. They are
 written and finalized the same way, into a directory of their own, and the
 graph's directory is not touched.
 """
@@ -52,14 +52,23 @@ from .graph_database import AttributeType, GraphDataBase
 logger = logging.getLogger(__name__)
 
 FORMAT_VERSION = 1
-EXTRA_FORMAT_VERSION = 1
+EXTRA_FORMAT_VERSION = 2
+"""The version of a directory of extra fields that holds edge attributes.
+One that holds none is version 1, as written before there were extra edge
+attributes, and both are read."""
+EXTRA_FORMAT_VERSIONS = (1, EXTRA_FORMAT_VERSION)
 RESERVED_NODE_NAMES = ("id", "step", "own")
 """Names the reads give to arrays of their own (the node id, the step that
 reached a node, the block's own nodes): not names of extra attributes."""
+RESERVED_EDGE_NAMES = ("u", "v")
+"""The ends of an edge in what the reads return: not names of extra edge
+attributes."""
+_RESERVED = {"node": RESERVED_NODE_NAMES, "edge": RESERVED_EDGE_NAMES}
 _EXTRA_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,232}")
 """The name of an extra attribute: letters, digits, ``_``, ``.`` and ``-``,
 not starting with ``.`` or ``-``, at most 233 characters. It is part of the
-name of a file, ``node_<name>-<12 characters>.npy``, which a file system
+name of a file, ``node_<name>-<12 characters>.npy`` (``edge_`` for an edge
+attribute), which a file system
 commonly limits to 255 bytes."""
 ID_DTYPE = np.dtype("<u8")
 ROW_DTYPE = np.dtype("<i8")
@@ -72,7 +81,7 @@ class UnfinalizedWrites(RuntimeError):
 
 class GraphIsReadOnly(RuntimeError):
     """A write that would change the graph was made through a handle opened
-    with ``extra_fields``, which writes extra node attributes only."""
+    with ``extra_fields``, which writes extra attributes only."""
 
 
 @contextmanager
@@ -217,27 +226,71 @@ class _Segment:
         return records
 
 
-def _ids_crc32(ids: np.ndarray) -> int:
-    """The crc32 of node ids in row order, a few million at a time."""
-    checksum = 0
-    for start in range(0, len(ids), 1 << 22):
-        chunk = np.asarray(ids[start : start + (1 << 22)], dtype=ID_DTYPE)
+def _crc32(values: np.ndarray, dtype: np.dtype, checksum: int = 0) -> int:
+    """The crc32 of an array as ``dtype``, a few million entries at a time."""
+    for start in range(0, len(values), 1 << 22):
+        chunk = np.asarray(values[start : start + (1 << 22)], dtype=dtype)
         checksum = zlib.crc32(chunk.tobytes(), checksum)
     return checksum
 
 
-class _ExtraFields:
-    """A directory of extra node attributes of one graph::
+def _ids_crc32(ids: np.ndarray) -> int:
+    """The crc32 of node ids in row order."""
+    return _crc32(ids, ID_DTYPE)
 
-        meta.json            version, extends, node_attrs, arrays
-        node_<attr>-<x>.npy  one array per attribute, in the graph's row order
+
+def _edges_crc32(indptr: np.ndarray, nbr: np.ndarray) -> int:
+    """The crc32 of the edges as they are stored: the neighbours of every
+    row, as row numbers. With the node ids in row order that is the edge
+    list of the graph."""
+    return _crc32(nbr, ROW_DTYPE, _crc32(indptr, ROW_DTYPE))
+
+
+def _half_edges(
+    indptr: np.ndarray, nbr: np.ndarray, rows: np.ndarray, others: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Where in the half-edge arrays each row of ``rows`` has the row of
+    ``others`` as a neighbour, and whether it has. The neighbours of a row
+    are stored in ascending order, so each is found by bisection."""
+    lo = np.asarray(indptr[rows], dtype=ROW_DTYPE)
+    end = np.asarray(indptr[rows + 1], dtype=ROW_DTYPE)
+    hi = end.copy()
+    while True:
+        open_ = np.flatnonzero(lo < hi)
+        if len(open_) == 0:
+            break
+        mid = (lo[open_] + hi[open_]) // 2
+        less = np.asarray(nbr[mid]) < others[open_]
+        lo[open_[less]] = mid[less] + 1
+        hi[open_[~less]] = mid[~less]
+    found = lo < end
+    found[found] = np.asarray(nbr[lo[found]]) == others[found]
+    return lo, found
+
+
+class _ExtraFields:
+    """A directory of extra attributes of one graph::
+
+        meta.json            version, extends, node_attrs, arrays,
+                             edge_attrs, edge_arrays
+        node_<attr>-<x>.npy  one array per node attribute, in the graph's
+                             row order
+        edge_<attr>-<x>.npy  one array per edge attribute, in the order of
+                             the graph's ``nbr``: an edge has an entry
+                             under each of its ends
         segments/            writes that are not in the arrays yet
         finalize.lock
 
     ``extends`` says which graph the rows are those of: its node count,
     the name of the set of arrays it was last built into, and a checksum
-    of its node ids in row order. ``arrays`` names the file of each
+    of its node ids in row order. ``arrays`` names the file of each node
     attribute, or nothing for one that was declared and never finalized.
+
+    A directory that holds edge attributes is version 2. ``edge_attrs`` and
+    ``edge_arrays`` are what ``node_attrs`` and ``arrays`` are for the
+    nodes, and ``extends`` has the graph's edge count and a checksum of its
+    edges as well. A directory that never held an edge attribute is
+    version 1 and has none of these.
     """
 
     def __init__(self, path: Path):
@@ -253,10 +306,10 @@ class _ExtraFields:
         meta = json.loads(file.read_text())
         if not isinstance(meta, dict) or "extends" not in meta:
             raise ValueError(f"{self.path} is not a directory of extra node attributes")
-        if meta["version"] != EXTRA_FORMAT_VERSION:
+        if meta["version"] not in EXTRA_FORMAT_VERSIONS:
             raise RuntimeError(
                 f"{self.path} is extra-fields format version {meta['version']}, "
-                f"this library reads version {EXTRA_FORMAT_VERSION}"
+                f"this library reads versions {list(EXTRA_FORMAT_VERSIONS)}"
             )
         self.meta = meta
 
@@ -275,9 +328,21 @@ class _ExtraFields:
         folder = self.path / "segments"
         return sorted(folder.glob("*.npys")) if folder.exists() else []
 
-    def record_dtype(self, attrs: Iterable[str]) -> np.dtype:
-        specs = self.stored["node_attrs"]
-        return np.dtype([("id", ID_DTYPE)] + [(a, *_field(specs[a])) for a in attrs])
+    def attrs(self, kind: str = "node") -> dict[str, Any]:
+        """The node or the edge attributes the directory declares. One
+        written before there were extra edge attributes declares none."""
+        return self.stored.get(f"{kind}_attrs", {})
+
+    def files(self, kind: str = "node") -> dict[str, str]:
+        """The file of each node or edge attribute that was finalized."""
+        return self.stored.get("arrays" if kind == "node" else "edge_arrays", {})
+
+    def record_dtype(self, attrs: Iterable[str], kind: str = "node") -> np.dtype:
+        specs = self.attrs(kind)
+        keys = (
+            [("id", ID_DTYPE)] if kind == "node" else [("u", ID_DTYPE), ("v", ID_DTYPE)]
+        )
+        return np.dtype(keys + [(a, *_field(specs[a])) for a in attrs])
 
 
 class CSRGraphDataBase(GraphDataBase):
@@ -313,8 +378,8 @@ class CSRGraphDataBase(GraphDataBase):
 
         extra_fields:
 
-            One directory, or several, that hold node attributes of this
-            graph outside the graph's own directory. The graph is opened as
+            One directory, or several, that hold node and edge attributes
+            of this graph outside the graph's own directory. The graph is opened as
             it is (mode ``"r"`` or ``"r+"``); every attribute the
             directories hold is read with it, with the type its directory
             records, and written through it::
@@ -370,11 +435,31 @@ class CSRGraphDataBase(GraphDataBase):
             none of them holds raises: open the graph with the directory it
             is to go into.
 
+            **Values on the edges** are extra fields too:
+            ``write_edge_arrays(u, v, score=s)`` writes one value per edge
+            of the graph, an edge being named by the ids of its two ends in
+            either order, and ``score`` is read with the edges like a
+            stored edge attribute (:meth:`read_arrays`, :meth:`read_block`,
+            :meth:`read_edges`, :meth:`read_graph`, ``step_edges``) and
+            listed by :attr:`edge_attrs`. All of the above holds for it,
+            with ``edge_attrs`` in place of ``node_attrs``: the first write
+            that names it creates it with the type of the values written,
+            later writes have that type, and a name that the graph stores
+            or that two directories hold is refused. Node and edge
+            attributes are named apart, so one name may be both; ``u`` and
+            ``v`` are not names of edge attributes. A directory holds node
+            attributes, edge attributes or both.
+            :meth:`stored_extra_edge_fields` tells which edge attributes a
+            directory holds. Values of edges are written as arrays only:
+            the writes that take edges as dictionaries (``write_edges``,
+            ``bulk_write_edges``, ``write_attrs`` with ``edge_attrs``) are
+            writes of the graph.
+
             **The graph is read-only through such a handle.** Writes of
-            edges, of nodes with stored attributes, ``drop_edges``,
-            ``drop_edge_attr`` and ``drop_node_attr`` of a stored attribute
-            raise :class:`GraphIsReadOnly`; nothing in the graph's
-            directory is created, changed or locked. The node writes
+            edges, of edge or node values for stored attributes,
+            ``drop_edges``, and ``drop_edge_attr`` and ``drop_node_attr``
+            of a stored attribute raise :class:`GraphIsReadOnly`; nothing
+            in the graph's directory is created, changed or locked. The node writes
             (``write_node_arrays``, ``write_attrs``, ``write_nodes``,
             ``bulk_write_nodes``) take extra attributes only and need no
             position, unless a ``roi`` is given: then a node with a value
@@ -404,14 +489,30 @@ class CSRGraphDataBase(GraphDataBase):
             opening it with a graph of another node count, or of other ids
             or another row order, raises ``ValueError``. Adding edges to
             the graph, or rebuilding it from the same nodes, keeps its
-            extra fields valid.
+            extra node attributes valid.
+
+            Values of edges are stored in the order of the graph's edges,
+            one entry under each end of an edge as for a stored edge
+            attribute, so they belong to one list of edges. A directory
+            that holds an edge attribute records the graph's edge count
+            and a checksum of its edges as well (``num_edges`` and
+            ``edges_crc32`` beside the node count in ``extends`` of its
+            ``meta.json``, which is then ``version`` 2), and opening it
+            with a graph of other edges raises ``ValueError``, also when
+            the directory holds node attributes too. Rebuilding the graph
+            from the same nodes and edges keeps it valid; adding an edge
+            does not. A directory that holds node attributes only is
+            version 1, as it was before there were extra edge attributes,
+            and records nothing of the edges.
 
             Limits. A node that was never written reads as NaN (0 for an
             integer or a bool, which cannot be told from a written 0). A
             written NaN counts as not written. Writing an id that is not a
             node of the graph is found at finalize, which then raises
             ``ValueError`` and changes nothing; the segments stay until
-            they are removed. Finalize holds the node ids and every
+            they are removed. The same holds for a value of an edge that
+            is not an edge of the graph: two nodes that no edge joins, an
+            end that is not a node. Finalize holds the node ids and every
             attribute it rebuilds in memory. As for the graph: finalize
             when the writers are done (a record appended to a segment while
             it is merged is lost), a record cut short by a killed writer is
@@ -454,6 +555,7 @@ class CSRGraphDataBase(GraphDataBase):
         self.extra_fields = [Path(folder) for folder in extra_fields or ()]
         self._extra_dirs: list[_ExtraFields] = []
         self._extra: dict[str, _ExtraFields] = {}
+        self._extra_edges: dict[str, _ExtraFields] = {}
         if self.extra_fields and mode not in self.read_modes:
             raise ValueError(
                 f"mode {mode!r} creates the graph; extra_fields belong to a "
@@ -511,7 +613,7 @@ class CSRGraphDataBase(GraphDataBase):
                 (edge_attrs, self.meta["edge_attrs"], "edge"),
             ):
                 for name, attr_type in (given or {}).items():
-                    if what == "node" and self.extra_fields and name not in stored:
+                    if self.extra_fields and name not in stored:
                         continue  # an extra attribute: see _open_extra_fields
                     if name not in stored:
                         raise ValueError(
@@ -531,7 +633,7 @@ class CSRGraphDataBase(GraphDataBase):
         stored_roi = self.meta.get("total_roi")
         self.total_roi = None if stored_roi is None else Roi(*stored_roi)
         if self.extra_fields:
-            self._open_extra_fields(node_attrs or {})
+            self._open_extra_fields(node_attrs or {}, edge_attrs or {})
 
     # -- extra fields -------------------------------------------------------
 
@@ -547,32 +649,69 @@ class CSRGraphDataBase(GraphDataBase):
             return {}
         return CSRGraphDataBase._types(extra.meta["node_attrs"])
 
-    def _extends(self) -> dict[str, Any]:
-        """What an extra directory records of this graph."""
-        ids = np.load(self.path / self.meta["generation"] / "ids.npy", mmap_mode="r")
-        return {
+    @staticmethod
+    def stored_extra_edge_fields(path: Path | str) -> dict[str, AttributeType]:
+        """The edge attributes a directory of extra fields holds, with their
+        types; empty when ``path`` is not such a directory."""
+        try:
+            extra = _ExtraFields(Path(path))
+        except (ValueError, NotADirectoryError):
+            return {}
+        if extra.meta is None:
+            return {}
+        return CSRGraphDataBase._types(extra.attrs("edge"))
+
+    def _extends(self, edges: bool = False) -> dict[str, Any]:
+        """What an extra directory records of this graph; of its edges too
+        when the directory holds edge attributes."""
+        folder = self.path / self.meta["generation"]
+        of = {
             "num_nodes": self.meta["num_nodes"],
             "generation": self.meta["generation"],
-            "ids_crc32": _ids_crc32(ids),
+            "ids_crc32": _ids_crc32(np.load(folder / "ids.npy", mmap_mode="r")),
         }
+        if edges:
+            of["num_edges"] = self.meta["num_edges"]
+            of["edges_crc32"] = _edges_crc32(
+                np.load(folder / "indptr.npy", mmap_mode="r"),
+                np.load(folder / "nbr.npy", mmap_mode="r"),
+            )
+        return of
 
     def _check_extends(self, extra: _ExtraFields) -> None:
         of = extra.stored["extends"]
+        edges = bool(extra.attrs("edge"))
         if of["num_nodes"] != self.meta["num_nodes"]:
             raise ValueError(
                 f"{extra.path} holds attributes of a graph of {of['num_nodes']} "
                 f"nodes; {self.path} has {self.meta['num_nodes']}"
             )
+        if edges and of["num_edges"] != self.meta["num_edges"]:
+            raise ValueError(
+                f"{extra.path} holds edge attributes of a graph of "
+                f"{of['num_edges']} edges; {self.path} has {self.meta['num_edges']}"
+            )
         # the same set of arrays is the same rows; another set (edges were
-        # added, the graph was built again) is compared by its node ids
+        # added, the graph was built again) is compared by its node ids,
+        # and by its edges when the directory holds values of them
         if of["generation"] != self.meta["generation"]:
-            if of["ids_crc32"] != self._extends()["ids_crc32"]:
+            now = self._extends(edges)
+            if of["ids_crc32"] != now["ids_crc32"]:
                 raise ValueError(
                     f"{extra.path} holds attributes of a graph with other nodes, "
                     f"or the same nodes in another order, than {self.path}"
                 )
+            if edges and of["edges_crc32"] != now["edges_crc32"]:
+                raise ValueError(
+                    f"{extra.path} holds edge attributes of a graph with other "
+                    f"edges than {self.path}"
+                )
 
-    def _open_extra_fields(self, given: Mapping[str, AttributeType]) -> None:
+    def _open_extra_fields(
+        self,
+        given: Mapping[str, AttributeType],
+        given_edges: Mapping[str, AttributeType],
+    ) -> None:
         if self.meta["generation"] is None:
             raise ValueError(
                 f"{self.path} was never finalized; extra fields belong to a "
@@ -602,61 +741,69 @@ class CSRGraphDataBase(GraphDataBase):
                 )
             self._extra_dirs.append(extra)
         self._map_extra_fields()
-        # node_attrs may name extra attributes: to create them up front, or
-        # to have the recorded type checked
-        named = {
-            name: _spec(attr_type)
-            for name, attr_type in given.items()
-            if name not in self.meta["node_attrs"]
-        }
-        new = {name: spec for name, spec in named.items() if name not in self._extra}
-        if new and self.mode == "r":
-            raise ValueError(
-                f"node attributes {sorted(new)} are neither in {self.path} nor "
-                f"in its extra fields, which hold {sorted(self._extra)}"
-            )
-        if new:
-            self._declare_extra(new)
-        for name, spec in named.items():
-            self._same_spec(name, spec)
+        # node_attrs and edge_attrs may name extra attributes: to create
+        # them up front, or to have the recorded type checked
+        for kind, types in (("node", given), ("edge", given_edges)):
+            named = {
+                name: _spec(attr_type)
+                for name, attr_type in types.items()
+                if name not in self.meta[f"{kind}_attrs"]
+            }
+            held = self._held(kind)
+            new = {name: spec for name, spec in named.items() if name not in held}
+            if new and self.mode == "r":
+                raise ValueError(
+                    f"{kind} attributes {sorted(new)} are neither in {self.path} "
+                    f"nor in its extra fields, which hold {sorted(held)}"
+                )
+            if new:
+                self._declare_extra(new, kind)
+            for name, spec in named.items():
+                self._same_spec(name, spec, kind)
+
+    def _held(self, kind: str = "node") -> dict[str, _ExtraFields]:
+        """The directory that holds each extra node or edge attribute."""
+        return self._extra if kind == "node" else self._extra_edges
 
     def _map_extra_fields(self) -> None:
         """Which directory holds each extra attribute, from what the
         directories say now. A name held twice is refused."""
-        found: dict[str, _ExtraFields] = {}
+        found: dict[str, dict[str, _ExtraFields]] = {"node": {}, "edge": {}}
         for extra in self._extra_dirs:
             if extra.meta is None:
                 continue
             self._check_extends(extra)
-            for name in extra.meta["node_attrs"]:
-                if name in RESERVED_NODE_NAMES:
-                    raise ValueError(
-                        f"{extra.path} holds a node attribute named {name!r}, "
-                        "which the reads use for an array of their own"
-                    )
-                if name in self.meta["node_attrs"]:
-                    raise ValueError(
-                        f"node attribute {name!r} of {extra.path} is also stored "
-                        f"in {self.path} itself"
-                    )
-                if name in found:
-                    raise ValueError(
-                        f"node attribute {name!r} is held by {found[name].path} "
-                        f"and by {extra.path}"
-                    )
-                found[name] = extra
-        self._extra = found
+            for kind, held in found.items():
+                for name in extra.attrs(kind):
+                    if name in _RESERVED[kind]:
+                        raise ValueError(
+                            f"{extra.path} holds {'an' if kind == 'edge' else 'a'} "
+                            f"{kind} attribute named {name!r}, which the reads "
+                            "use for an array of their own"
+                        )
+                    if name in self.meta[f"{kind}_attrs"]:
+                        raise ValueError(
+                            f"{kind} attribute {name!r} of {extra.path} is also "
+                            f"stored in {self.path} itself"
+                        )
+                    if name in held:
+                        raise ValueError(
+                            f"{kind} attribute {name!r} is held by "
+                            f"{held[name].path} and by {extra.path}"
+                        )
+                    held[name] = extra
+        self._extra, self._extra_edges = found["node"], found["edge"]
 
-    def _same_spec(self, name: str, spec: dict[str, Any]) -> None:
-        extra = self._extra[name]
-        recorded = extra.stored["node_attrs"][name]
+    def _same_spec(self, name: str, spec: dict[str, Any], kind: str = "node") -> None:
+        extra = self._held(kind)[name]
+        recorded = extra.attrs(kind)[name]
         if spec != recorded:
             raise ValueError(
-                f"node attribute {name!r} is {self._types({name: recorded})[name]} "
+                f"{kind} attribute {name!r} is {self._types({name: recorded})[name]} "
                 f"in {extra.path}, not {self._types({name: spec})[name]}"
             )
 
-    def _check_new_extra(self, names: Iterable[str]) -> None:
+    def _check_new_extra(self, names: Iterable[str], kind: str = "node") -> None:
         """Whether attributes of these names may be created by this handle."""
         names = sorted(names, key=str)
         if not names:
@@ -665,28 +812,30 @@ class CSRGraphDataBase(GraphDataBase):
             raise ValueError(f"{names} are not all names: an attribute name is a str")
         if self.mode == "r":
             raise RuntimeError("Trying to write to read-only DB")
-        reserved = [n for n in names if n in RESERVED_NODE_NAMES]
+        reserved = [n for n in names if n in _RESERVED[kind]]
         if reserved:
             raise ValueError(
-                f"{reserved} are not names of node attributes: the reads use "
-                f"{list(RESERVED_NODE_NAMES)} for arrays of their own"
+                f"{reserved} are not names of {kind} attributes: the reads use "
+                f"{list(_RESERVED[kind])} for arrays of their own"
             )
         unfit = [n for n in names if not _EXTRA_NAME.fullmatch(n)]
         if unfit:
             raise ValueError(
-                f"{unfit} are not names of extra node attributes: a name is "
+                f"{unfit} are not names of extra {kind} attributes: a name is "
                 "made of letters, digits, '_', '.' and '-', does not start "
                 "with '.' or '-' and has at most 233 characters (it is part of "
                 "the name of a file)"
             )
         if len(self._extra_dirs) != 1:
             raise ValueError(
-                f"{names} are new node attributes and "
+                f"{names} are new {kind} attributes and "
                 f"{len(self._extra_dirs)} extra directories are open: open the "
                 "graph with the one directory they are to go into"
             )
 
-    def _declare_extra(self, specs: Mapping[str, dict[str, Any]]) -> None:
+    def _declare_extra(
+        self, specs: Mapping[str, dict[str, Any]], kind: str = "node"
+    ) -> None:
         """Record new extra attributes in the one directory that is open.
         Another process may declare the same ones at the same time: the
         first to hold the lock writes them, the others find them. Either
@@ -694,26 +843,34 @@ class CSRGraphDataBase(GraphDataBase):
         recorded, none."""
         if not specs:
             return
-        self._check_new_extra(specs)
+        self._check_new_extra(specs, kind)
         (extra,) = self._extra_dirs
         extra.path.mkdir(parents=True, exist_ok=True)
         with _locked(extra.path):
             extra.reload()
             if extra.meta is None:
                 extra.meta = {
-                    "version": EXTRA_FORMAT_VERSION,
+                    "version": 1,
                     "extends": self._extends(),
                     "node_attrs": {},
                     "arrays": {},
                 }
-            held = extra.meta["node_attrs"]
+            held = extra.meta.setdefault(f"{kind}_attrs", {})
             for name, spec in specs.items():
                 if name in held and held[name] != spec:
                     extra.reload()
                     self._map_extra_fields()
-                    self._same_spec(name, spec)
+                    self._same_spec(name, spec, kind)
             new = {name: spec for name, spec in specs.items() if name not in held}
             if new:
+                if kind == "edge" and not held:
+                    # the first edge attribute of the directory: from here
+                    # on it is tied to the graph's edges as well
+                    self._reload_meta()
+                    self._check_extends(extra)
+                    extra.meta["extends"] = self._extends(edges=True)
+                    extra.meta["version"] = EXTRA_FORMAT_VERSION
+                    extra.meta.setdefault("edge_arrays", {})
                 held.update(new)
                 extra.write()
         self._map_extra_fields()
@@ -729,54 +886,76 @@ class CSRGraphDataBase(GraphDataBase):
             specs[name] = extra.stored["node_attrs"][name]
         return specs
 
+    def _edge_specs(self) -> dict[str, dict[str, Any]]:
+        """Every edge attribute this handle reads: stored, then extra."""
+        specs = dict(self.meta["edge_attrs"])
+        for name, extra in self._extra_edges.items():
+            specs[name] = extra.attrs("edge")[name]
+        return specs
+
+    def _merged(self, attrs: Iterable[str], kind: str = "node") -> None:
+        """Refuse to read extra attributes of a directory that has writes
+        which are not in its arrays yet."""
+        held = self._held(kind)
+        for extra in {id(held[a]): held[a] for a in attrs if a in held}.values():
+            if extra.pending():
+                raise UnfinalizedWrites(
+                    f"{extra.path} has writes that are not in its arrays yet; "
+                    "call finalize(), or read without its attributes"
+                )
+
     def _refuse(self, what: str) -> None:
         if self._extra_dirs:
             raise GraphIsReadOnly(
                 f"{what}: {self.path} is read-only through a handle opened with "
-                "extra_fields; only extra node attributes are written, into "
+                "extra_fields; only extra attributes are written, into "
                 f"{[str(e.path) for e in self._extra_dirs]}. Open the graph "
                 "without extra_fields to change it"
             )
 
     def _split_extra(
-        self, attrs: Iterable[str]
+        self, attrs: Iterable[str], kind: str = "node"
     ) -> list[tuple[_ExtraFields, list[str]]]:
         """Extra attribute names by the directory that holds them."""
         attrs = list(attrs)
+        held = self._held(kind)
         return [
-            (extra, [a for a in attrs if self._extra[a] is extra])
+            (extra, [a for a in attrs if held[a] is extra])
             for extra in self._extra_dirs
-            if any(self._extra[a] is extra for a in attrs)
+            if any(held[a] is extra for a in attrs)
         ]
 
-    def _new_extra_names(self, attrs: Iterable[str]) -> list[str]:
+    def _new_extra_names(self, attrs: Iterable[str], kind: str = "node") -> list[str]:
         """Refuse stored attributes and give the names that no directory
         holds yet. Nothing is recorded."""
         attrs = list(attrs)
-        stored = [a for a in attrs if a in self.meta["node_attrs"]]
+        stored = [a for a in attrs if a in self.meta[f"{kind}_attrs"]]
         if stored:
-            self._refuse(f"cannot write the node attributes {stored}")
-        if any(a not in self._extra for a in attrs):
+            self._refuse(f"cannot write the {kind} attributes {stored}")
+        if any(a not in self._held(kind) for a in attrs):
             for extra in self._extra_dirs:
                 extra.reload()  # another process may have created them
             self._map_extra_fields()
             # the arrays this handle loaded do not hold what was found
             self._arrays = None
-        new = [a for a in attrs if a not in self._extra]
-        self._check_new_extra(new)
+        new = [a for a in attrs if a not in self._held(kind)]
+        self._check_new_extra(new, kind)
         return new
 
     @staticmethod
-    def _spec_of_values(name: str, values: np.ndarray) -> dict[str, Any]:
-        """The type an array of values, one entry per node, declares."""
+    def _spec_of_values(
+        name: str, values: np.ndarray, kind: str = "node"
+    ) -> dict[str, Any]:
+        """The type an array of values, one entry per node or per edge,
+        declares."""
         if values.dtype.kind not in "fiub":
             raise NotImplementedError(
-                f"node attribute {name!r}: attributes of type {values.dtype} are "
+                f"{kind} attribute {name!r}: attributes of type {values.dtype} are "
                 "not supported by the CSR backend"
             )
         if values.ndim not in (1, 2) or (values.ndim == 2 and values.shape[1] < 1):
             raise ValueError(
-                f"node attribute {name!r} has shape {values.shape}; expected "
+                f"{kind} attribute {name!r} has shape {values.shape}; expected "
                 "(N,) for a scalar or (N, k) for a vector"
             )
         size = values.shape[1] if values.ndim == 2 else 0
@@ -793,29 +972,65 @@ class CSRGraphDataBase(GraphDataBase):
             raise ValueError(
                 f"{int(ids.min())} is not a node id: an id is not negative"
             )
+        self._append_extra("node", {"id": ids}, attrs)
+
+    def _write_extra_edge_arrays(
+        self, u: np.ndarray, v: np.ndarray, attrs: Mapping[str, Any]
+    ) -> None:
+        u, v = np.asarray(u), np.asarray(v)
+        for ids in (u, v):
+            if ids.ndim != 1 or (len(ids) and ids.dtype.kind not in "iu"):
+                raise ValueError(
+                    f"the ends of the edges are {ids.dtype} of shape {ids.shape}; "
+                    "node ids are integers, one per edge"
+                )
+            if ids.dtype.kind == "i" and len(ids) and int(ids.min()) < 0:
+                raise ValueError(
+                    f"{int(ids.min())} is not a node id: an id is not negative"
+                )
+        if u.shape != v.shape:
+            raise ValueError(
+                f"u and v have shapes {u.shape} and {v.shape}; expected one "
+                "entry per edge in each"
+            )
+        u, v = u.astype(ID_DTYPE), v.astype(ID_DTYPE)
+        # an edge is stored from its smaller end, whichever way it is given
+        self._append_extra(
+            "edge", {"u": np.minimum(u, v), "v": np.maximum(u, v)}, attrs
+        )
+
+    def _append_extra(
+        self, kind: str, keys: dict[str, np.ndarray], attrs: Mapping[str, Any]
+    ) -> None:
+        """Append values of extra attributes, one entry per node (``keys``
+        is its id) or per edge (its ends), to this handle's segments."""
+        count = len(next(iter(keys.values())))
         arrays = {name: np.asarray(values) for name, values in attrs.items()}
         # every check of the call comes before anything is recorded: a write
         # that is refused declares no attribute
-        new = self._new_extra_names(arrays)
+        new = self._new_extra_names(arrays, kind)
         for name, values in arrays.items():
-            if values.ndim == 0 or len(values) != len(ids):
+            if values.ndim == 0 or len(values) != count:
                 raise ValueError(
-                    f"node attribute {name!r} has shape {values.shape}; "
-                    f"expected one entry for each of the {len(ids)} ids"
+                    f"{kind} attribute {name!r} has shape {values.shape}; "
+                    f"expected one entry for each of the {count} "
+                    f"{'ids' if kind == 'node' else 'edges'}"
                 )
         given = {
-            name: self._spec_of_values(name, values) for name, values in arrays.items()
+            name: self._spec_of_values(name, values, kind)
+            for name, values in arrays.items()
         }
         for name, spec in given.items():
             if name not in new:
-                self._same_spec(name, spec)
-        self._declare_extra({name: given[name] for name in new})
-        for extra, names in self._split_extra(arrays):
-            records = np.empty(len(ids), dtype=extra.record_dtype(names))
-            records["id"] = ids
+                self._same_spec(name, spec, kind)
+        self._declare_extra({name: given[name] for name in new}, kind)
+        for extra, names in self._split_extra(arrays, kind):
+            records = np.empty(count, dtype=extra.record_dtype(names, kind))
+            for key, values in keys.items():
+                records[key] = values
             for name in names:
                 records[name] = arrays[name]
-            self._segment("nodes", extra.path).append(records)
+            self._segment(f"{kind}s", extra.path).append(records)
 
     @staticmethod
     def _fits(name: str, value: Any, spec: dict[str, Any]) -> None:
@@ -931,23 +1146,40 @@ class CSRGraphDataBase(GraphDataBase):
         extra.reload()
         self._reload_meta()
         self._check_extends(extra)
-        # the node ids are all that is read of the graph
-        ids = np.load(self.path / self.meta["generation"] / "ids.npy")
+        # the node ids are all that is read of the graph, and for values of
+        # edges which node is joined to which
+        folder = self.path / self.meta["generation"]
+        ids = np.load(folder / "ids.npy")
         n = len(ids)
         by_id = np.argsort(ids, kind="stable")
         sorted_ids = ids[by_id]
-        specs = extra.stored["node_attrs"]
-        files = extra.stored["arrays"]
-        values: dict[str, np.ndarray] = {}
+
+        def rows_of(given: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            at = np.searchsorted(sorted_ids, given)
+            at[at == n] = 0
+            if n == 0:
+                return at, np.zeros(len(given), dtype=bool)
+            return by_id[at], sorted_ids[at] == given
+
+        values: dict[tuple[str, str], np.ndarray] = {}
+
+        def merge(kind: str, path: Path, batch: np.ndarray, at: np.ndarray) -> None:
+            count = n if kind == "node" else len(nbr)
+            for name in (batch.dtype.names or ())[1 if kind == "node" else 2 :]:
+                if name not in extra.attrs(kind):
+                    raise ValueError(f"{path} holds {name!r}, unknown to {extra.path}")
+                if (kind, name) not in values:
+                    values[kind, name] = self._extra_array(
+                        extra, name, count, copy=True, kind=kind
+                    )
+                written = self._present(batch[name])
+                values[kind, name][at[written]] = batch[name][written]
+
         for path in paths:
+            if path.name.startswith("edges-"):
+                continue
             for batch in _Segment.read(path):
-                at = np.searchsorted(sorted_ids, batch["id"])
-                at[at == n] = 0
-                known = (
-                    sorted_ids[at] == batch["id"]
-                    if n
-                    else np.zeros(len(batch), dtype=bool)
-                )
+                rows, known = rows_of(batch["id"])
                 if not known.all():
                     some = np.unique(batch["id"][~known])[:5].tolist()
                     raise ValueError(
@@ -955,43 +1187,62 @@ class CSRGraphDataBase(GraphDataBase):
                         f"are not nodes of {self.path} (for example {some}); "
                         f"nothing was finalized in {extra.path}"
                     )
-                rows = by_id[at]
-                for name in (batch.dtype.names or ())[1:]:
-                    if name not in specs:
-                        raise ValueError(
-                            f"{path} holds {name!r}, unknown to {extra.path}"
-                        )
-                    if name not in values:
-                        values[name] = self._extra_array(extra, name, n, copy=True)
-                    written = self._present(batch[name])
-                    values[name][rows[written]] = batch[name][written]
-        for name, array in values.items():
-            file = f"node_{name}-{uuid.uuid4().hex[:12]}.npy"
+                merge("node", path, batch, rows)
+        edge_paths = [path for path in paths if path.name.startswith("edges-")]
+        indptr = nbr = np.zeros(0, dtype=ROW_DTYPE)
+        if edge_paths:
+            indptr = np.load(folder / "indptr.npy", mmap_mode="r")
+            nbr = np.load(folder / "nbr.npy", mmap_mode="r")
+        for path in edge_paths:
+            for batch in _Segment.read(path):
+                (ru, known_u), (rv, known_v) = rows_of(batch["u"]), rows_of(batch["v"])
+                known = known_u & known_v
+                # an edge is stored under both of its ends
+                under_u = under_v = np.zeros(len(batch), dtype=ROW_DTYPE)
+                if known.all():
+                    under_u, known = _half_edges(indptr, nbr, ru, rv)
+                    under_v, _ = _half_edges(indptr, nbr, rv, ru)
+                if not known.all():
+                    some = np.unique(
+                        np.stack([batch["u"], batch["v"]], axis=1)[~known], axis=0
+                    )[:5].tolist()
+                    raise ValueError(
+                        f"{path} holds values for {int((~known).sum())} edges that "
+                        f"are not edges of {self.path} (for example {some}); "
+                        f"nothing was finalized in {extra.path}"
+                    )
+                merge("edge", path, batch, under_u)
+                merge("edge", path, batch, under_v)
+        for (kind, name), array in values.items():
+            file = f"{kind}_{name}-{uuid.uuid4().hex[:12]}.npy"
             np.save(extra.path / file, array)
-            files[name] = file
-        extra.stored["extends"] = {
-            "num_nodes": n,
-            "generation": self.meta["generation"],
-            "ids_crc32": _ids_crc32(ids),
-        }
+            extra.files(kind)[name] = file
+        if extra.stored["extends"]["generation"] != self.meta["generation"]:
+            # the same nodes, and the same edges where that matters, in
+            # another set of arrays
+            extra.stored["extends"] = self._extends(bool(extra.attrs("edge")))
         extra.write()
         # the arrays that were replaced, and any that a finalize which was
         # killed before it recorded them left behind
-        named = set(files.values())
-        for file in extra.path.glob("node_*-*.npy"):
-            if file.name not in named:
-                file.unlink(missing_ok=True)
+        for kind in ("node", "edge"):
+            named = set(extra.files(kind).values())
+            for file in extra.path.glob(f"{kind}_*-*.npy"):
+                if file.name not in named:
+                    file.unlink(missing_ok=True)
         for path in paths:
             path.unlink(missing_ok=True)
 
     @staticmethod
-    def _extra_array(extra: _ExtraFields, name: str, n: int, copy: bool = False):
-        """One extra attribute of every node, in row order. One that was
+    def _extra_array(
+        extra: _ExtraFields, name: str, n: int, copy: bool = False, kind: str = "node"
+    ):
+        """One extra attribute of every node, in row order, or of every
+        edge under each of its ends, in the order of ``nbr``. One that was
         never finalized is all missing values."""
-        file = extra.stored["arrays"].get(name)
+        file = extra.files(kind).get(name)
         if file is not None:
             return np.load(extra.path / file, mmap_mode=None if copy else "r")
-        dtype, *shape = _field(extra.stored["node_attrs"][name])
+        dtype, *shape = _field(extra.attrs(kind)[name])
         full = (n, *(shape[0] if shape else ()))
         if copy:
             return np.full(full, _missing(dtype), dtype=dtype)
@@ -1153,7 +1404,9 @@ class CSRGraphDataBase(GraphDataBase):
 
     @property
     def edge_attrs(self) -> dict[str, AttributeType]:
-        return self._types(self.meta["edge_attrs"])
+        """The edge attributes and their types: those stored in the graph,
+        then the extra fields this handle was opened with."""
+        return self._types(self._edge_specs())
 
     @property
     def num_nodes(self) -> int:
@@ -1199,6 +1452,10 @@ class CSRGraphDataBase(GraphDataBase):
         self._map_extra_fields()
         for name, extra in self._extra.items():
             arrays[f"node_{name}"] = self._extra_array(extra, name, len(arrays["ids"]))
+        for name, extra in self._extra_edges.items():
+            arrays[f"edge_{name}"] = self._extra_array(
+                extra, name, len(arrays["nbr"]), kind="edge"
+            )
         self._arrays = arrays
         return self._arrays
 
@@ -1256,8 +1513,16 @@ class CSRGraphDataBase(GraphDataBase):
         self, u: np.ndarray, v: np.ndarray, **attrs: np.ndarray
     ) -> None:
         """Append edges given as arrays: endpoint ids and one array per
-        attribute. The order of an edge's endpoints does not matter."""
-        self._refuse("cannot write edges")
+        attribute. The order of an edge's endpoints does not matter.
+        Through a handle with ``extra_fields``: values of extra attributes
+        for edges of the graph; without an attribute the call would add
+        the edges themselves and raises :class:`GraphIsReadOnly`."""
+        if self._extra_dirs:
+            if not attrs:
+                self._refuse("cannot write edges")
+            self._write_extra_edge_arrays(u, v, attrs)
+            self._after_write()
+            return
         records = np.empty(len(u), dtype=self._record_dtype("edge", list(attrs)))
         u, v = np.asarray(u, dtype=ID_DTYPE), np.asarray(v, dtype=ID_DTYPE)
         records["u"], records["v"] = np.minimum(u, v), np.maximum(u, v)
@@ -1534,50 +1799,80 @@ class CSRGraphDataBase(GraphDataBase):
         as if the attribute had never been written and it can be written
         again. Writes that are not merged yet are merged first, so the drop
         is a finalize that leaves the attribute out, with the cost and the
-        lock of one. As for a finalize: drop when the writers are done."""
+        lock of one. Through a handle with ``extra_fields`` this raises
+        :class:`GraphIsReadOnly`.
+
+        An attribute **of an extra directory** is removed as
+        :meth:`drop_node_attr` removes one: its array, the unmerged writes
+        of it and its declaration, and with the last attribute of the
+        directory every file of it. One that none of the open directories
+        holds was never written: nothing is done.
+
+        As for a finalize: drop when the writers are done."""
         if self.mode == "r":
             raise RuntimeError("Trying to write to read-only DB")
-        self._refuse(f"cannot drop the edge attribute {name!r}")
-        if name not in self.meta["edge_attrs"]:
+        if name in self.meta["edge_attrs"]:
+            self._refuse(f"cannot drop the edge attribute {name!r}")
+            self._drop_stored("edge", name)
+            return
+        if not self._extra_dirs:
             raise ValueError(f"unknown edge attribute {name!r}")
-        self._drop_stored("edge", name)
+        self._close_segments()
+        for extra in self._extra_dirs:
+            self._drop_extra(extra, name, "edge")
+        self._map_extra_fields()
+        self._arrays = None
 
     def _drop_stored(self, kind: str, name: str) -> None:
         self._close_segments()
         with _locked(self.path):
             self._rebuild(self._pending(), without=(kind, name))
 
-    def _drop_extra(self, extra: _ExtraFields, name: str) -> None:
+    def _drop_extra(self, extra: _ExtraFields, name: str, kind: str = "node") -> None:
         """Remove one attribute from a directory of extra fields."""
         if not (extra.path / "meta.json").exists():
             return
         with _locked(extra.path):
             extra.reload()
-            if extra.meta is None or name not in extra.meta["node_attrs"]:
+            if extra.meta is None or name not in extra.attrs(kind):
                 return  # another process dropped it first
-            if len(extra.meta["node_attrs"]) == 1:
+            if len(extra.attrs("node")) + len(extra.attrs("edge")) == 1:
                 # the last attribute: every file goes, the lock file last.
                 # The segments of a directory hold its attributes only
                 stale = [
                     extra.path / "meta.json",
                     *extra.path.glob("node_*-*.npy"),
+                    *extra.path.glob("edge_*-*.npy"),
                     *extra.pending(),
                     extra.path / "finalize.lock",
                 ]
                 extra.meta = None
             else:
-                self._strip_segments(extra.pending(), name)
-                del extra.meta["node_attrs"][name]
-                file = extra.meta["arrays"].pop(name, None)
+                self._strip_segments(
+                    [p for p in extra.pending() if p.name.startswith(f"{kind}s-")],
+                    name,
+                    keys=1 if kind == "node" else 2,
+                )
+                del extra.attrs(kind)[name]
+                file = extra.files(kind).pop(name, None)
+                if kind == "edge" and not extra.attrs("edge"):
+                    # the last edge attribute: the directory is of node
+                    # attributes alone again, as before its first one
+                    extra.stored.pop("edge_attrs", None)
+                    extra.stored.pop("edge_arrays", None)
+                    for key in ("num_edges", "edges_crc32"):
+                        extra.stored["extends"].pop(key, None)
+                    extra.stored["version"] = 1
                 extra.write()
                 stale = [] if file is None else [extra.path / file]
             for path in stale:
                 path.unlink(missing_ok=True)
 
     @staticmethod
-    def _strip_segments(paths: list[Path], name: str) -> None:
+    def _strip_segments(paths: list[Path], name: str, keys: int = 1) -> None:
         """Write the segments again without the field ``name``. A record
-        that carried nothing else is left out."""
+        that carried nothing else than its ``keys`` (the id of a node, the
+        ends of an edge) is left out."""
         for path in paths:
             batches = _Segment.read(path)
             if not any(name in (batch.dtype.names or ()) for batch in batches):
@@ -1587,8 +1882,8 @@ class CSRGraphDataBase(GraphDataBase):
             with open(tmp, "wb") as file:
                 for batch in batches:
                     names = [n for n in batch.dtype.names or () if n != name]
-                    if len(names) == 1:
-                        continue  # the id alone
+                    if len(names) == keys:
+                        continue  # the id alone, or the ends
                     records = np.empty(
                         len(batch), dtype=[(n, batch.dtype[n]) for n in names]
                     )
@@ -1615,21 +1910,24 @@ class CSRGraphDataBase(GraphDataBase):
         ``("node_attr", name)`` for every node attribute but the position
         (those the graph stores, then those of the ``extra_fields`` this
         handle was opened with) and ``("edge_attr", name)`` for every edge
-        attribute. Each is an argument list of :meth:`part_paths`.
+        attribute, stored and then extra. Each is an argument list of
+        :meth:`part_paths`.
 
         A part is listed when the graph declares it, whether or not
         anything is stored for it yet."""
         meta, extras = self._stored()
         position = meta["position_attribute"]
         node_attrs = [k for k in meta["node_attrs"] if k != position]
+        edge_attrs = list(meta["edge_attrs"])
         for extra in extras:
             if extra.meta is not None:
                 node_attrs += list(extra.meta["node_attrs"])
+                edge_attrs += list(extra.attrs("edge"))
         return [
             ("nodes", None),
             ("edges", None),
             *(("node_attr", k) for k in node_attrs),
-            *(("edge_attr", k) for k in meta["edge_attrs"]),
+            *(("edge_attr", k) for k in edge_attrs),
         ]
 
     def part_paths(self, part: str, name: str | None = None) -> list[Path]:
@@ -1660,7 +1958,10 @@ class CSRGraphDataBase(GraphDataBase):
             to the first attribute its ``meta.json`` declares, so an
             attribute alone in a directory owns all of it.
         ``"edge_attr"``
-            The array of the attribute.
+            The array of the attribute; for one in a directory of extra
+            fields, as for a node attribute there. The first attribute of
+            a directory is its first node attribute, or its first edge
+            attribute when it holds none of the nodes.
 
         A part that stores nothing has no files: every part but the nodes
         before the first finalize, and an extra attribute that is declared
@@ -1674,7 +1975,7 @@ class CSRGraphDataBase(GraphDataBase):
 
         Raises ``ValueError`` for the position attribute, which is part of
         the nodes, and for an attribute the graph does not declare, unless
-        the handle has ``extra_fields``: a node attribute that none of its
+        the handle has ``extra_fields``: an attribute that none of its
         directories holds was not written yet and has no files."""
         meta, extras = self._stored()
         if part not in ("nodes", "edges", "node_attr", "edge_attr"):
@@ -1705,26 +2006,25 @@ class CSRGraphDataBase(GraphDataBase):
             )
         if part == "edges":
             return arrays("indptr", "nbr")
-        if part == "edge_attr":
-            if name not in meta["edge_attrs"]:
-                raise ValueError(f"unknown edge attribute {name!r}")
-            return arrays(f"edge_{name}")
-        if name == position:
+        kind = "edge" if part == "edge_attr" else "node"
+        if kind == "node" and name == position:
             raise ValueError(
                 f"{name!r} is the position attribute: it is part of the nodes"
             )
-        if name in meta["node_attrs"]:
-            return arrays(f"node_{name}")
+        if name in meta[f"{kind}_attrs"]:
+            return arrays(f"{kind}_{name}")
         for extra in extras:
-            if extra.meta is None or name not in extra.meta["node_attrs"]:
+            if extra.meta is None or name not in extra.attrs(kind):
                 continue
-            first = next(iter(extra.meta["node_attrs"])) == name
-            file = extra.meta["arrays"].get(name)
+            declared = [("node", k) for k in extra.attrs("node")]
+            declared += [("edge", k) for k in extra.attrs("edge")]
+            first = declared[0] == (kind, name)
+            file = extra.files(kind).get(name)
             return (present(extra.path) if first else []) + (
                 [] if file is None else [extra.path / file]
             )
         if not extras:
-            raise ValueError(f"unknown node attribute {name!r}")
+            raise ValueError(f"unknown {kind} attribute {name!r}")
         return []
 
     def pending_paths(self) -> list[Path]:
@@ -2047,14 +2347,7 @@ class CSRGraphDataBase(GraphDataBase):
         for name in attrs:
             if name not in specs:
                 raise ValueError(f"unknown node attribute {name!r}")
-        for extra in {
-            id(self._extra[a]): self._extra[a] for a in attrs if a in self._extra
-        }.values():
-            if extra.pending():
-                raise UnfinalizedWrites(
-                    f"{extra.path} has writes that are not in its arrays yet; "
-                    "call finalize(), or read without its attributes"
-                )
+        self._merged(attrs)
         for name in attrs:
             out[name] = np.asarray(arrays[f"node_{name}"][rows])
         return out
@@ -2110,13 +2403,16 @@ class CSRGraphDataBase(GraphDataBase):
             )
         arrays = self._readable()
         node_attrs = list(self._node_specs()) if node_attrs is None else node_attrs
-        edge_attrs = list(self.meta["edge_attrs"]) if edge_attrs is None else edge_attrs
+        edge_specs = self._edge_specs()
+        edge_attrs = list(edge_specs) if edge_attrs is None else edge_attrs
         if arrays is None:
             arrays = self._empty()
-        for name in step_edges or ():
-            if name not in self.meta["edge_attrs"]:
+        for name in [*edge_attrs, *(step_edges or ())]:
+            if name not in edge_specs:
                 raise ValueError(f"unknown edge attribute {name!r}")
-            dtype = np.dtype(self.meta["edge_attrs"][name]["dtype"])
+        self._merged([*edge_attrs, *(step_edges or ())], "edge")
+        for name in step_edges or ():
+            dtype = np.dtype(edge_specs[name]["dtype"])
             if dtype.kind != "f":
                 raise ValueError(
                     f"step_edges: edge attribute {name!r} is {dtype.name}; only "
@@ -2302,9 +2598,12 @@ class CSRGraphDataBase(GraphDataBase):
             "u": np.minimum(own_id, other_id)[keep],
             "v": np.maximum(own_id, other_id)[keep],
         }
+        specs = self._edge_specs()
         for name in attrs:
-            if name not in self.meta["edge_attrs"]:
+            if name not in specs:
                 raise ValueError(f"unknown edge attribute {name!r}")
+        self._merged(attrs, "edge")
+        for name in attrs:
             columns[name] = np.asarray(arrays[f"edge_{name}"][at[keep]])
         return columns
 
@@ -2326,7 +2625,7 @@ class CSRGraphDataBase(GraphDataBase):
                 "Pass one or the other."
             )
         arrays = self._readable() or self._empty()
-        read_attrs = list(self.meta["edge_attrs"]) if read_attrs is None else read_attrs
+        read_attrs = list(self._edge_specs()) if read_attrs is None else read_attrs
         if nodes is not None:
             wanted = np.array([n["id"] for n in nodes], dtype=ID_DTYPE)
             rows = self._rows_of_ids(arrays, wanted)
