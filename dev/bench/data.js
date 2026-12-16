@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796848247835,
+  "lastUpdate": 1797433616146,
   "repoUrl": "https://github.com/funkelab/funlib.persistence",
   "entries": {
     "funlib.persistence": [
@@ -453,6 +453,41 @@ window.BENCHMARK_DATA = {
           {
             "name": "pytest wall time",
             "value": 22.298,
+            "unit": "s",
+            "extra": "`uv run pytest` in the tests job"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "William Patton",
+            "username": "pattonw",
+            "email": "wllmpttn24@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "b127bcd197c7f3382715b2ae79fee42a77da4f28",
+          "message": "Merge pull request #64 from funkelab/feat/edge-extra-fields\n\nCSR: extra edge attributes in the extra-fields directories",
+          "timestamp": "2026-12-16T15:05:09Z",
+          "url": "https://github.com/funkelab/funlib.persistence/commit/b127bcd197c7f3382715b2ae79fee42a77da4f28"
+        },
+        "date": 1797433615575,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "import funlib.persistence (cold)",
+            "value": 806.298,
+            "range": "± 14.719",
+            "unit": "ms",
+            "extra": "interpreter startup 10.2 ms subtracted; n=10"
+          },
+          {
+            "name": "pytest wall time",
+            "value": 24.291,
             "unit": "s",
             "extra": "`uv run pytest` in the tests job"
           }
