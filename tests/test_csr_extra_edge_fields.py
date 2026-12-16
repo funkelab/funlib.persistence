@@ -330,6 +330,54 @@ def test_a_directory_of_node_attributes_alone_is_as_it_always_was(tmp_path):
         opened(tmp_path)
 
 
+def test_a_directory_is_of_node_attributes_alone_again_without_its_last_edge_attribute(
+    tmp_path,
+):
+    ids, _ = make_graph(tmp_path / "g.csr")
+    u, v = edge_arrays()
+    db = opened(tmp_path, "r+")
+    db.write_node_arrays(ids, label=(ids % 9).astype(np.int32))
+    file = tmp_path / "pred" / "meta.json"
+    alone = json.loads(file.read_text())
+    with db.bulk_write_mode():
+        db.write_edge_arrays(u, v, score=score_of(u, v))
+        db.write_edge_arrays(u, v, cut=u % 2 == 0)
+    assert json.loads(file.read_text())["version"] == 2
+
+    # one edge attribute is left: the directory is still tied to the edges
+    db.drop_edge_attr("score")
+    meta = json.loads(file.read_text())
+    assert meta["version"] == 2 and meta["extends"]["num_edges"] == E
+    assert sorted(meta["edge_attrs"]) == ["cut"]
+
+    # none is left: what the directory was before its first edge attribute,
+    # which a release that knows no extra edge attributes reads
+    db.drop_edge_attr("cut")
+    assert json.loads(file.read_text()) == alone
+    assert not list((tmp_path / "pred").glob("edge_*")) and not db.pending_paths()
+    db = opened(tmp_path)
+    assert db.edge_attrs == {"weight": "float32"}
+    nodes, edges = db.read_arrays()
+    assert nodes["label"].tolist() == (nodes["id"] % 9).tolist()
+    assert sorted(edges) == ["u", "v", "weight"]
+
+    # the next edge attribute ties it to the graph's edges again
+    db = opened(tmp_path, "r+")
+    db.write_edge_arrays(u, v, score=score_of(u, v))
+    meta = json.loads(file.read_text())
+    assert meta["version"] == 2 and meta["extends"]["num_edges"] == E
+    assert sorted(meta["extends"]) == [
+        "edges_crc32",
+        "generation",
+        "ids_crc32",
+        "num_edges",
+        "num_nodes",
+    ]
+    nodes, edges = opened(tmp_path).read_arrays()
+    assert nodes["label"].tolist() == (nodes["id"] % 9).tolist()
+    assert edges["score"].tolist() == score_of(edges["u"], edges["v"]).tolist()
+
+
 def test_extra_edge_fields_of_another_graph_are_refused(tmp_path):
     ids, pos = make_graph(tmp_path / "g.csr")
     u, v = edge_arrays()

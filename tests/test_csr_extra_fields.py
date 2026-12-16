@@ -460,6 +460,8 @@ def test_the_graph_is_read_only_through_a_handle_with_extra_fields(tmp_path):
         lambda: db.write_node_arrays(one, position=pos[:1]),
         lambda: db.write_node_arrays(one, position=pos[:1], label=np.ones(1, np.int32)),
         lambda: db.write_edge_arrays(ids[:1], ids[2:3], weight=[1.0]),
+        # no attribute: the edge itself, which only the graph can take
+        lambda: db.write_edge_arrays(ids[:1], ids[2:3]),
         lambda: db.write_nodes(graph.nodes, attributes=["position"]),
         lambda: db.write_edges(graph.nodes, graph.edges),
         lambda: db.bulk_write_edges(graph.nodes, graph.edges),

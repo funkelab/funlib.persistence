@@ -282,7 +282,8 @@ pred/model_a/edge_refined-<x>.npy      (2 E,), in the order of the graph's nbr
 
 A directory that holds node attributes only is written as before, as
 version 1, and is read by releases that know no extra edge attributes. The
-first edge attribute makes it version 2, which those releases refuse.
+first edge attribute makes it version 2, which those releases refuse;
+dropping its last edge attribute makes it version 1 again.
 
 What to know:
 

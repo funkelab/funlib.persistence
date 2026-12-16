@@ -54,8 +54,8 @@ logger = logging.getLogger(__name__)
 FORMAT_VERSION = 1
 EXTRA_FORMAT_VERSION = 2
 """The version of a directory of extra fields that holds edge attributes.
-One that never held any is version 1, as written before there were extra
-edge attributes, and both are read."""
+One that holds none is version 1, as written before there were extra edge
+attributes, and both are read."""
 EXTRA_FORMAT_VERSIONS = (1, EXTRA_FORMAT_VERSION)
 RESERVED_NODE_NAMES = ("id", "step", "own")
 """Names the reads give to arrays of their own (the node id, the step that
@@ -1515,8 +1515,11 @@ class CSRGraphDataBase(GraphDataBase):
         """Append edges given as arrays: endpoint ids and one array per
         attribute. The order of an edge's endpoints does not matter.
         Through a handle with ``extra_fields``: values of extra attributes
-        for edges of the graph."""
+        for edges of the graph; without an attribute the call would add
+        the edges themselves and raises :class:`GraphIsReadOnly`."""
         if self._extra_dirs:
+            if not attrs:
+                self._refuse("cannot write edges")
             self._write_extra_edge_arrays(u, v, attrs)
             self._after_write()
             return
@@ -1852,6 +1855,14 @@ class CSRGraphDataBase(GraphDataBase):
                 )
                 del extra.attrs(kind)[name]
                 file = extra.files(kind).pop(name, None)
+                if kind == "edge" and not extra.attrs("edge"):
+                    # the last edge attribute: the directory is of node
+                    # attributes alone again, as before its first one
+                    extra.stored.pop("edge_attrs", None)
+                    extra.stored.pop("edge_arrays", None)
+                    for key in ("num_edges", "edges_crc32"):
+                        extra.stored["extends"].pop(key, None)
+                    extra.stored["version"] = 1
                 extra.write()
                 stale = [] if file is None else [extra.path / file]
             for path in stale:
