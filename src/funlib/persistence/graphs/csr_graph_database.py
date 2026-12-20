@@ -2107,16 +2107,31 @@ class CSRGraphDataBase(GraphDataBase):
         }
         return [ids[owner[once]], ids[nbr[once]]], attrs
 
-    def finalize(self) -> None:
+    def finalize(self, memory_budget: int | None = None, num_workers: int = 1) -> None:
         """Merge every segment on disk into a new set of arrays.
 
         A node or edge written more than once keeps, per attribute, its last
         written value. An edge with an endpoint that is not a node is
-        dropped. Holds the whole graph in memory.
+        dropped.
+
+        When ``memory_budget`` is ``None`` (the default), holds the whole
+        graph in memory. When ``memory_budget`` is a positive integer (in
+        bytes), runs an out-of-core multi-pass merge bounded by
+        ``memory_budget`` (with optional ``num_workers`` threads).
 
         Through a handle with ``extra_fields`` it merges the segments of
         the extra directories instead, into the arrays of the attributes
         that were written, and leaves the graph alone."""
+        if memory_budget is not None and (
+            isinstance(memory_budget, bool) or memory_budget <= 0
+        ):
+            raise ValueError(
+                f"memory_budget must be a positive integer, got {memory_budget!r}"
+            )
+        if isinstance(num_workers, bool) or num_workers <= 0:
+            raise ValueError(
+                f"num_workers must be a positive integer, got {num_workers!r}"
+            )
         if self.mode == "r":
             raise RuntimeError("Trying to write to read-only DB")
         self._close_segments()
@@ -2143,7 +2158,16 @@ class CSRGraphDataBase(GraphDataBase):
                 )
             return
         with _locked(self.path):
-            self._finalize()
+            if memory_budget is None:
+                self._finalize()
+            else:
+                paths = self._pending()
+                if paths:
+                    from ._out_of_core import finalize_out_of_core
+
+                    finalize_out_of_core(
+                        self, paths, memory_budget, num_workers=num_workers
+                    )
 
     def _finalize(self) -> None:
         paths = self._pending()
@@ -2255,7 +2279,10 @@ class CSRGraphDataBase(GraphDataBase):
         else:
             out["nbr"] = np.zeros(0, dtype=ROW_DTYPE)
             for name, spec in self.meta["edge_attrs"].items():
-                out[f"edge_{name}"] = np.zeros(0, dtype=np.dtype(spec["dtype"]))
+                dtype, *shape = _field(spec)
+                out[f"edge_{name}"] = np.zeros(
+                    (0, *(shape[0] if shape else ())), dtype=dtype
+                )
         out["indptr"] = indptr
         if dropped:
             logger.warning(
@@ -2267,9 +2294,8 @@ class CSRGraphDataBase(GraphDataBase):
         folder.mkdir()
         for name, values in out.items():
             np.save(folder / f"{name}.npy", np.ascontiguousarray(values))
-        previous = self.meta.get("generation")
-        self.meta.update(
-            generation=generation,
+        self._commit_generation(
+            generation,
             origin=origin.tolist(),
             bounds=[position.min(axis=0).tolist(), position.max(axis=0).tolist()]
             if n
@@ -2277,6 +2303,28 @@ class CSRGraphDataBase(GraphDataBase):
             num_nodes=n,
             num_edges=num_edges,
             dropped_edges=dropped,
+        )
+
+    def _commit_generation(
+        self,
+        generation: str,
+        *,
+        origin: list[float],
+        bounds: list[list[float]] | None,
+        num_nodes: int,
+        num_edges: int,
+        dropped_edges: int,
+    ) -> None:
+        """Atomically publish ``generation`` via ``meta.json`` and drop the
+        previous generation directory."""
+        previous = self.meta.get("generation")
+        self.meta.update(
+            generation=generation,
+            origin=origin,
+            bounds=bounds,
+            num_nodes=num_nodes,
+            num_edges=num_edges,
+            dropped_edges=dropped_edges,
         )
         self._write_meta()
         self._arrays = None
