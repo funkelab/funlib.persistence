@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import shutil
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +15,7 @@ import pytest
 from funlib.geometry import Roi
 
 from funlib.persistence.graphs import CSRGraphDataBase
-from funlib.persistence.graphs._out_of_core import _BucketSpillWriter
+from funlib.persistence.graphs._out_of_core import _BucketSpillWriter, _load_slice
 from funlib.persistence.graphs.graph_database import AttributeType
 from funlib.persistence.types import Vec
 
@@ -26,7 +27,15 @@ def _compare_dbs(pa: Path, pb: Path, seed: int = 0) -> None:
     for k in meta_a:
         if k == "generation":
             continue
-        assert meta_a[k] == meta_b[k], f"meta[{k!r}] mismatch"
+        if k in ("origin", "bounds") and meta_a[k] is not None:
+            assert meta_b[k] is not None
+            assert np.array_equal(
+                np.asarray(meta_a[k], dtype=float),
+                np.asarray(meta_b[k], dtype=float),
+                equal_nan=True,
+            ), f"meta[{k!r}] mismatch"
+        else:
+            assert meta_a[k] == meta_b[k], f"meta[{k!r}] mismatch"
 
     gen_a = meta_a["generation"]
     gen_b = meta_b["generation"]
@@ -58,7 +67,7 @@ def _compare_dbs(pa: Path, pb: Path, seed: int = 0) -> None:
 
         bounds = meta_a.get("bounds")
         rng = np.random.default_rng(seed + 17)
-        if bounds is not None:
+        if bounds is not None and np.all(np.isfinite(bounds)):
             lo = np.asarray(bounds[0], dtype=float)
             hi = np.asarray(bounds[1], dtype=float)
             span = np.maximum(hi - lo, 1.0)
@@ -957,3 +966,167 @@ def test_single_id_and_single_edge_over_budget_and_truncated_segment(
     do.finalize(memory_budget=4096)
     do.close()
     _compare_dbs(ref, ooc, seed=1)
+
+
+def test_pass2a_hub_node_following_normal_node_is_chunked(tmp_path: Path) -> None:
+    """Pass 2a isolates a high-degree hub following a normal-degree row and chunks it."""
+    path = tmp_path / "hub"
+    db = CSRGraphDataBase(
+        path,
+        mode="w",
+        node_attrs={"position": Vec(float, 3)},
+        edge_attrs={"adj": float},
+        cell_size=10.0,
+    )
+    n = 450
+    ids = np.arange(1, n + 1, dtype=np.uint64)
+    # Place node 1..9 in cell 0 (normal degree 1) and hub node 10 in cell 1 connected to 11..450
+    pos = np.zeros((n, 3), dtype=float)
+    pos[9:, 0] = 15.0  # cell 1
+    with db.bulk_write_mode(worker=True):
+        db.write_node_arrays(ids, position=pos)
+        u = np.concatenate(
+            [np.array([1], dtype=np.uint64), np.full(n - 10, 10, dtype=np.uint64)]
+        )
+        v = np.concatenate([np.array([2], dtype=np.uint64), ids[10:]])
+        db.write_edge_arrays(u, v, adj=np.ones(len(u)))
+    db.finalize()
+
+    # Round 2: edges-only update under tight budget (stream_chunk_rows == 256)
+    with db.bulk_write_mode(worker=True):
+        db.write_edge_arrays(
+            np.array([2, 10], dtype=np.uint64),
+            np.array([3, 11], dtype=np.uint64),
+            adj=np.array([0.25, 0.75]),
+        )
+    db.close()
+
+    ref = tmp_path / "ref"
+    ooc = tmp_path / "ooc"
+    shutil.copytree(path, ref)
+    shutil.copytree(path, ooc)
+
+    dr = CSRGraphDataBase(ref, mode="r+")
+    dr.finalize()
+    dr.close()
+
+    nbr_slice_lengths: list[int] = []
+
+    def spy_load_slice(fpath: Path, start: int, stop: int) -> np.ndarray:
+        if fpath.name == "nbr.npy":
+            nbr_slice_lengths.append(stop - start)
+        return _load_slice(fpath, start, stop)
+
+    do = CSRGraphDataBase(ooc, mode="r+")
+    with patch("funlib.persistence.graphs._out_of_core._load_slice", spy_load_slice):
+        do.finalize(memory_budget=16384)
+    do.close()
+
+    assert nbr_slice_lengths, "expected Pass 2a to stream existing nbr.npy"
+    assert max(nbr_slice_lengths) <= 256
+    assert len(nbr_slice_lengths) >= 2
+    _compare_dbs(ref, ooc, seed=10)
+
+
+@pytest.mark.parametrize(
+    "n_nodes,budget,workers,two_rounds",
+    [
+        (5, 16384, 1, False),
+        (5, 16384, 1, True),
+        (200, 16384, 1, False),
+        (200, 16384, 4, False),
+        (200, 16384, 4, True),
+    ],
+)
+def test_partial_node_update_with_nan_position(
+    tmp_path: Path, n_nodes: int, budget: int, workers: int, two_rounds: bool
+) -> None:
+    """Partial updates with all-NaN position preserve prior position and origin without warnings."""
+    path = tmp_path / "src"
+    db = CSRGraphDataBase(
+        path,
+        mode="w",
+        node_attrs={"position": Vec(float, 3), "size": int},
+        edge_attrs={"adj": float},
+        cell_size=10.0,
+    )
+    ids = np.arange(1, n_nodes + 1, dtype=np.uint64)
+    pos = np.column_stack(
+        [np.arange(n_nodes, dtype=float) * 2.0, np.zeros(n_nodes), np.zeros(n_nodes)]
+    )
+    with db.bulk_write_mode(worker=True):
+        db.write_node_arrays(ids, position=pos, size=np.arange(n_nodes, dtype=np.int64))
+        if n_nodes >= 2:
+            db.write_edge_arrays(ids[:-1], ids[1:], adj=np.ones(n_nodes - 1))
+    if two_rounds:
+        db.finalize()
+    db.close()
+
+    # Partial update from a separate handle writing NaN positions for a subset
+    upd_ids = ids[:: max(1, n_nodes // 5)]
+    nan_pos = np.full((len(upd_ids), 3), np.nan)
+    db2 = CSRGraphDataBase(path, mode="r+")
+    with db2.bulk_write_mode(worker=True):
+        db2.write_node_arrays(
+            upd_ids,
+            position=nan_pos,
+            size=np.full(len(upd_ids), 999, dtype=np.int64),
+        )
+    db2.close()
+
+    ref = tmp_path / "ref"
+    ooc = tmp_path / "ooc"
+    shutil.copytree(path, ref)
+    shutil.copytree(path, ooc)
+
+    dr = CSRGraphDataBase(ref, mode="r+")
+    dr.finalize()
+    dr.close()
+
+    do = CSRGraphDataBase(ooc, mode="r+")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        do.finalize(memory_budget=budget, num_workers=workers)
+    do.close()
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warnings, [str(w.message) for w in runtime_warnings]
+    _compare_dbs(ref, ooc, seed=n_nodes + workers)
+    meta = json.loads((ooc / "meta.json").read_text())
+    assert meta["origin"] == [0.0, 0.0, 0.0]
+
+
+def test_all_nan_new_node_position_matches_in_memory(tmp_path: Path) -> None:
+    """Brand-new node with only NaN position matches _build bit-for-bit."""
+    path = tmp_path / "all_nan"
+    db = CSRGraphDataBase(
+        path,
+        mode="w",
+        node_attrs={"position": Vec(float, 3), "size": int},
+        edge_attrs={},
+        cell_size=10.0,
+    )
+    with db.bulk_write_mode(worker=True):
+        db.write_node_arrays(
+            np.array([1, 2], dtype=np.uint64),
+            position=np.array([[np.nan, np.nan, np.nan], [1.0, 2.0, 3.0]]),
+            size=np.array([10, 20]),
+        )
+    db.close()
+
+    ref = tmp_path / "ref"
+    ooc = tmp_path / "ooc"
+    shutil.copytree(path, ref)
+    shutil.copytree(path, ooc)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        dr = CSRGraphDataBase(ref, mode="r+")
+        dr.finalize()
+        dr.close()
+
+        do = CSRGraphDataBase(ooc, mode="r+")
+        do.finalize(memory_budget=16384)
+        do.close()
+
+    _compare_dbs(ref, ooc, seed=55)

@@ -87,11 +87,13 @@ def _unpack_present_mask(mask: np.ndarray, idx: int) -> np.ndarray:
     return ((mask[:, idx // 8] >> np.uint8(idx % 8)) & np.uint8(1)).astype(bool)
 
 
-def _quantile_splits(values: np.ndarray, num_parts: int) -> np.ndarray:
+def _quantile_splits(
+    values: np.ndarray, num_parts: int, *, assume_sorted: bool = False
+) -> np.ndarray:
     """Compute strictly increasing ``side='right'`` split keys from sample ``values``."""
     if num_parts <= 1 or len(values) == 0:
         return np.empty(0, dtype=values.dtype)
-    sorted_vals = np.sort(values)
+    sorted_vals = values if assume_sorted else np.sort(values)
     idx = np.linspace(0, len(sorted_vals), num_parts + 1, dtype=np.int64)[1:-1]
     splits = np.unique(sorted_vals[idx])
     # Drop split equal to minimum if any so bucket 0 stays meaningful when possible
@@ -165,6 +167,15 @@ class _NodeLeaf:
     max_pos: np.ndarray
     cell_keys: np.ndarray
     cell_counts: np.ndarray
+
+
+@dataclass
+class _IdDedupChunk:
+    path: Path
+    count: int
+    min_valid_pos: np.ndarray | None
+    has_nan_pos: bool
+    sample_pos: np.ndarray
 
 
 @dataclass
@@ -534,6 +545,322 @@ def _process_node_bucket(
                 io_buffer_budget,
                 origin,
                 cell_size,
+                pos_attr,
+                ndims,
+                scratch,
+                next_id,
+                counter_lock,
+            )
+        )
+    return leaves
+
+
+def _dedup_id_bucket(
+    path: Path,
+    count: int,
+    spill_dtype: np.dtype,
+    leaf_dtype: np.dtype,
+    node_attr_names: list[str],
+    worker_budget: int,
+    io_buffer_budget: int,
+    pos_attr: str,
+    ndims: int,
+    scratch: Path,
+    next_id: itertools.count,
+    counter_lock: threading.Lock,
+) -> list[_IdDedupChunk]:
+    """Deduplicate node records by ``id`` (handling missing/NaN positions)."""
+    if count == 0 or not path.exists():
+        path.unlink(missing_ok=True)
+        return []
+
+    def _alloc_id() -> int:
+        with counter_lock:
+            return next(next_id)
+
+    def _summarize_leaf(dedup_recs: np.ndarray, dedup_path: Path) -> _IdDedupChunk:
+        pos = np.asarray(dedup_recs[pos_attr], dtype=np.float64).reshape(
+            len(dedup_recs), ndims
+        )
+        pres = CSRGraphDataBase._present(pos)
+        has_nan = not bool(np.all(pres))
+        valid = pos[pres]
+        min_vp = valid.min(axis=0) if len(valid) > 0 else None
+        if len(valid) > 4096:
+            step = max(1, len(valid) // 4096)
+            s_pos = np.ascontiguousarray(valid[::step][:4096], dtype=np.float64)
+        else:
+            s_pos = np.ascontiguousarray(valid, dtype=np.float64)
+        return _IdDedupChunk(
+            path=dedup_path,
+            count=len(dedup_recs),
+            min_valid_pos=min_vp,
+            has_nan_pos=has_nan,
+            sample_pos=s_pos,
+        )
+
+    file_bytes = count * spill_dtype.itemsize
+    if file_bytes * _SORT_OVERHEAD <= worker_budget:
+        recs = np.fromfile(path, dtype=spill_dtype)
+        path.unlink(missing_ok=True)
+        recs = recs[np.argsort(recs["seq"], kind="mergesort")]
+        fields: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for idx, name in enumerate(node_attr_names):
+            pres = _unpack_present_mask(recs["_present"], idx)
+            fields[name] = (recs[name], pres)
+        (out_ids,), out_fields = _last_present([recs["id"]], fields)
+        del recs, fields
+        dedup = np.empty(len(out_ids), dtype=leaf_dtype)
+        dedup["id"] = out_ids
+        for name, vals in out_fields.items():
+            dedup[name] = vals
+        del out_fields
+        dedup_path = scratch / f"p1a_dedup_{_alloc_id():06d}.bin"
+        with open(dedup_path, "wb") as f:
+            f.write(memoryview(dedup))
+        return [_summarize_leaf(dedup, dedup_path)]
+
+    # Subdivide by id quantile
+    chunk_rows = max(64, worker_budget // (4 * spill_dtype.itemsize))
+    sample_cap = min(8192, count)
+    sample_ids = np.empty(sample_cap, dtype=ID_DTYPE)
+    rng = np.random.default_rng(0)
+    seen = 0
+    min_id = max_id = 0
+    first_chunk = True
+    with open(path, "rb") as f:
+        while True:
+            chunk = np.fromfile(f, dtype=spill_dtype, count=chunk_rows)
+            if len(chunk) == 0:
+                break
+            ci_min = int(chunk["id"].min())
+            ci_max = int(chunk["id"].max())
+            if first_chunk:
+                min_id, max_id = ci_min, ci_max
+                first_chunk = False
+            else:
+                min_id = min(min_id, ci_min)
+                max_id = max(max_id, ci_max)
+            seen = _reservoir_add(sample_ids, seen, chunk["id"], rng)
+
+    if min_id == max_id:
+        best_seq: dict[str, int] = dict.fromkeys(node_attr_names, -1)
+        best_val: dict[str, np.ndarray] = {}
+        node_id: np.uint64 | None = None
+        with open(path, "rb") as f:
+            while True:
+                chunk = np.fromfile(f, dtype=spill_dtype, count=chunk_rows)
+                if len(chunk) == 0:
+                    break
+                if node_id is None:
+                    node_id = chunk["id"][0]
+                seqs = chunk["seq"]
+                for idx, name in enumerate(node_attr_names):
+                    pres = _unpack_present_mask(chunk["_present"], idx)
+                    if not np.any(pres):
+                        continue
+                    valid_idx = np.flatnonzero(pres)
+                    winner = int(valid_idx[int(np.argmax(seqs[valid_idx]))])
+                    w_seq = int(seqs[winner])
+                    if w_seq > best_seq[name]:
+                        best_seq[name] = w_seq
+                        best_val[name] = np.array(chunk[name][winner], copy=True)
+        path.unlink(missing_ok=True)
+        assert node_id is not None
+        dedup = np.empty(1, dtype=leaf_dtype)
+        dedup["id"][0] = node_id
+        for name in node_attr_names:
+            if name in best_val:
+                dedup[name][0] = best_val[name]
+            else:
+                dedup[name][0] = _missing(leaf_dtype[name].base)
+        dedup_path = scratch / f"p1a_dedup_{_alloc_id():06d}.bin"
+        with open(dedup_path, "wb") as f:
+            f.write(memoryview(dedup))
+        return [_summarize_leaf(dedup, dedup_path)]
+
+    sub_b = max(2, min(64, math.ceil(file_bytes * _SORT_OVERHEAD / worker_budget)))
+    splits = _quantile_splits(sample_ids[:seen], sub_b)
+    if len(splits) == 0:
+        mid = np.uint64(min_id + (max_id - min_id + 1) // 2)
+        splits = np.array([mid], dtype=ID_DTYPE)
+    num_sub = len(splits) + 1
+    writer = _BucketSpillWriter(
+        scratch,
+        f"p1a_sub_{_alloc_id():06d}",
+        num_sub,
+        spill_dtype,
+        max(4096, min(io_buffer_budget, worker_budget // 4)),
+    )
+    with open(path, "rb") as f:
+        while True:
+            chunk = np.fromfile(f, dtype=spill_dtype, count=chunk_rows)
+            if len(chunk) == 0:
+                break
+            bids = np.searchsorted(splits, chunk["id"], side="right")
+            writer.append_grouped(bids, chunk)
+    writer.flush()
+    path.unlink(missing_ok=True)
+
+    out_chunks: list[_IdDedupChunk] = []
+    for sb_idx in range(num_sub):
+        out_chunks.extend(
+            _dedup_id_bucket(
+                writer.paths[sb_idx],
+                int(writer.counts[sb_idx]),
+                spill_dtype,
+                leaf_dtype,
+                node_attr_names,
+                worker_budget,
+                io_buffer_budget,
+                pos_attr,
+                ndims,
+                scratch,
+                next_id,
+                counter_lock,
+            )
+        )
+    return out_chunks
+
+
+def _sort_morton_leaf_bucket(
+    path: Path,
+    count: int,
+    morton_dtype: np.dtype,
+    leaf_dtype: np.dtype,
+    node_attr_names: list[str],
+    worker_budget: int,
+    io_buffer_budget: int,
+    pos_attr: str,
+    ndims: int,
+    scratch: Path,
+    next_id: itertools.count,
+    counter_lock: threading.Lock,
+) -> list[_NodeLeaf]:
+    """Sort already-deduplicated node records by ``(key, id)``."""
+    if count == 0 or not path.exists():
+        path.unlink(missing_ok=True)
+        return []
+
+    def _alloc_id() -> int:
+        with counter_lock:
+            return next(next_id)
+
+    file_bytes = count * morton_dtype.itemsize
+    if file_bytes * _SORT_OVERHEAD <= worker_budget or count <= 1:
+        recs = np.fromfile(path, dtype=morton_dtype)
+        path.unlink(missing_ok=True)
+        order = np.lexsort((recs["id"], recs["key"]))
+        recs = recs[order]
+        n_out = len(recs)
+        keys = recs["key"]
+        pos = np.asarray(recs[pos_attr], dtype=np.float64).reshape(n_out, ndims)
+        leaf = np.empty(n_out, dtype=leaf_dtype)
+        leaf["id"] = recs["id"]
+        for name in node_attr_names:
+            leaf[name] = recs[name]
+        del recs
+        first = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+        local_cell_keys = keys[first]
+        local_cell_counts = np.diff(np.r_[first, n_out]).astype(ROW_DTYPE)
+        leaf_path = scratch / f"p1_leaf_{_alloc_id():06d}.bin"
+        with open(leaf_path, "wb") as f:
+            f.write(memoryview(leaf))
+        return [
+            _NodeLeaf(
+                path=leaf_path,
+                count=n_out,
+                min_pos=pos.min(axis=0),
+                max_pos=pos.max(axis=0),
+                cell_keys=local_cell_keys,
+                cell_counts=local_cell_counts,
+            )
+        ]
+
+    chunk_rows = max(64, worker_budget // (4 * morton_dtype.itemsize))
+    sample_cap = min(8192, count)
+    sample_keys = np.empty(sample_cap, dtype=np.uint64)
+    sample_ids = np.empty(sample_cap, dtype=ID_DTYPE)
+    rng = np.random.default_rng(0)
+    seen = 0
+    min_key = max_key = 0
+    min_id = max_id = 0
+    first_chunk = True
+    with open(path, "rb") as f:
+        while True:
+            chunk = np.fromfile(f, dtype=morton_dtype, count=chunk_rows)
+            if len(chunk) == 0:
+                break
+            ck_min, ck_max = int(chunk["key"].min()), int(chunk["key"].max())
+            ci_min, ci_max = int(chunk["id"].min()), int(chunk["id"].max())
+            if first_chunk:
+                min_key, max_key = ck_min, ck_max
+                min_id, max_id = ci_min, ci_max
+                first_chunk = False
+            else:
+                min_key, max_key = min(min_key, ck_min), max(max_key, ck_max)
+                min_id, max_id = min(min_id, ci_min), max(max_id, ci_max)
+            rem_seen = seen
+            if seen < sample_cap:
+                take = min(len(chunk), sample_cap - seen)
+                sample_keys[seen : seen + take] = chunk["key"][:take]
+                sample_ids[seen : seen + take] = chunk["id"][:take]
+                seen += take
+                rem_slice = chunk[take:]
+            else:
+                rem_slice = chunk
+            if len(rem_slice) > 0:
+                idx = rng.integers(0, rem_seen + np.arange(1, len(rem_slice) + 1))
+                for h in np.flatnonzero(idx < sample_cap).tolist():
+                    sample_keys[int(idx[h])] = rem_slice["key"][h]
+                    sample_ids[int(idx[h])] = rem_slice["id"][h]
+                seen += len(rem_slice)
+
+    sub_b = max(2, min(64, math.ceil(file_bytes * _SORT_OVERHEAD / worker_budget)))
+    split_on_key = min_key != max_key
+    if split_on_key:
+        splits = _quantile_splits(sample_keys[:seen], sub_b)
+        if len(splits) == 0:
+            splits = np.array(
+                [np.uint64(min_key + (max_key - min_key + 1) // 2)], dtype=np.uint64
+            )
+    else:
+        splits = _quantile_splits(sample_ids[:seen], sub_b)
+        if len(splits) == 0:
+            splits = np.array(
+                [np.uint64(min_id + (max_id - min_id + 1) // 2)], dtype=ID_DTYPE
+            )
+
+    num_sub = len(splits) + 1
+    writer = _BucketSpillWriter(
+        scratch,
+        f"p1b_sub_{_alloc_id():06d}",
+        num_sub,
+        morton_dtype,
+        max(4096, min(io_buffer_budget, worker_budget // 4)),
+    )
+    with open(path, "rb") as f:
+        while True:
+            chunk = np.fromfile(f, dtype=morton_dtype, count=chunk_rows)
+            if len(chunk) == 0:
+                break
+            vals = chunk["key"] if split_on_key else chunk["id"]
+            bids = np.searchsorted(splits, vals, side="right")
+            writer.append_grouped(bids, chunk)
+    writer.flush()
+    path.unlink(missing_ok=True)
+
+    leaves: list[_NodeLeaf] = []
+    for sb_idx in range(num_sub):
+        leaves.extend(
+            _sort_morton_leaf_bucket(
+                writer.paths[sb_idx],
+                int(writer.counts[sb_idx]),
+                morton_dtype,
+                leaf_dtype,
+                node_attr_names,
+                worker_budget,
+                io_buffer_budget,
                 pos_attr,
                 ndims,
                 scratch,
@@ -1095,13 +1422,17 @@ def finalize_out_of_core(
         t0 = time.perf_counter()
         n_pending_nodes = 0
         min_pos: np.ndarray | None = None
+        has_missing_pos = False
         reservoir_cap = min(
             _MAX_SAMPLE_SIZE,
             max(256, io_buffer_budget // max(8 * ndims * 2, 16)),
         )
         sample_pos = np.empty((reservoir_cap, ndims), dtype=np.float64)
+        sample_ids = np.empty(reservoir_cap, dtype=ID_DTYPE)
         sample_seen = 0
+        sample_id_seen = 0
         rng = np.random.default_rng(0)
+        rng_id = np.random.default_rng(1)
 
         for _, p in node_paths:
             for batch in _iter_segment_batches(p):
@@ -1111,9 +1442,24 @@ def finalize_out_of_core(
                 pos_b = np.asarray(batch[pos_attr], dtype=np.float64).reshape(
                     len(batch), ndims
                 )
-                bmin = pos_b.min(axis=0)
-                min_pos = bmin if min_pos is None else np.minimum(min_pos, bmin)
-                sample_seen = _reservoir_add(sample_pos, sample_seen, pos_b, rng)
+                pres_pos = CSRGraphDataBase._present(pos_b)
+                if not bool(np.all(pres_pos)):
+                    has_missing_pos = True
+                    valid_pos = pos_b[pres_pos]
+                else:
+                    valid_pos = pos_b
+                if len(valid_pos) > 0:
+                    bmin = valid_pos.min(axis=0)
+                    min_pos = bmin if min_pos is None else np.minimum(min_pos, bmin)
+                    sample_seen = _reservoir_add(
+                        sample_pos, sample_seen, valid_pos, rng
+                    )
+                sample_id_seen = _reservoir_add(
+                    sample_ids,
+                    sample_id_seen,
+                    np.asarray(batch["id"], dtype=ID_DTYPE),
+                    rng_id,
+                )
 
         has_node_records = n_pending_nodes > 0
         edges_only = (
@@ -1129,6 +1475,7 @@ def finalize_out_of_core(
             and n_existing > 0
         ):
             pos_file = prev_folder / f"node_{pos_attr}.npy"
+            ids_file_p0 = prev_folder / "ids.npy"
             for start in range(0, n_existing, stream_chunk_rows):
                 stop = min(n_existing, start + stream_chunk_rows)
                 pos_c = (
@@ -1136,15 +1483,29 @@ def finalize_out_of_core(
                     .reshape(-1, ndims)
                     .astype(np.float64)
                 )
-                cmin = pos_c.min(axis=0)
-                min_pos = cmin if min_pos is None else np.minimum(min_pos, cmin)
-                sample_seen = _reservoir_add(sample_pos, sample_seen, pos_c, rng)
+                pres_pos = CSRGraphDataBase._present(pos_c)
+                if not bool(np.all(pres_pos)):
+                    has_missing_pos = True
+                    valid_pos = pos_c[pres_pos]
+                else:
+                    valid_pos = pos_c
+                if len(valid_pos) > 0:
+                    cmin = valid_pos.min(axis=0)
+                    min_pos = cmin if min_pos is None else np.minimum(min_pos, cmin)
+                    sample_seen = _reservoir_add(
+                        sample_pos, sample_seen, valid_pos, rng
+                    )
+                id_c = _load_slice(ids_file_p0, start, stop)
+                sample_id_seen = _reservoir_add(
+                    sample_ids, sample_id_seen, id_c, rng_id
+                )
 
         logger.debug(
-            "Pass 0 scan: existing_nodes=%d pending_nodes=%d edges_only=%s elapsed=%.4fs",
+            "Pass 0 scan: existing_nodes=%d pending_nodes=%d edges_only=%s missing_pos=%s elapsed=%.4fs",
             n_existing,
             n_pending_nodes,
             edges_only,
+            has_missing_pos,
             time.perf_counter() - t0,
         )
 
@@ -1155,6 +1516,7 @@ def finalize_out_of_core(
         # -----------------------------------------------------------------
         t1 = time.perf_counter()
         if edges_only:
+            del sample_ids
             assert prev_folder is not None
             for fname in (
                 "ids.npy",
@@ -1174,6 +1536,7 @@ def finalize_out_of_core(
             )
             n_raw_nodes = n_existing + n_pending_nodes
             if n_raw_nodes == 0:
+                del sample_ids
                 n = 0
                 bounds = None
                 np.save(out_folder / "ids.npy", np.zeros(0, dtype=ID_DTYPE))
@@ -1186,7 +1549,7 @@ def finalize_out_of_core(
                         np.zeros((0, *(shape[0] if shape else ())), dtype=dtype),
                     )
             else:
-                # Compute Pass 1 worker budget and Morton bucket splits
+                # Compute Pass 1 worker budget and initial bucket splits
                 n_budget_hint = max(
                     n_existing,
                     min(
@@ -1218,18 +1581,22 @@ def finalize_out_of_core(
                 )
                 est_b = min(est_b, _MAX_INITIAL_PARTITIONS)
 
-                sample_cells = np.floor(
-                    (sample_pos[:sample_seen] - origin) / db.cell_size
-                ).astype(np.int64)
-                sample_keys = _interleave(sample_cells)
-                split_keys = _quantile_splits(sample_keys, est_b)
-                del sample_cells, sample_keys
-                num_buckets = len(split_keys) + 1
+                if has_missing_pos:
+                    splits = _quantile_splits(sample_ids[:sample_id_seen], est_b)
+                else:
+                    sample_cells = np.floor(
+                        (sample_pos[:sample_seen] - origin) / db.cell_size
+                    ).astype(np.int64)
+                    sample_keys = _interleave(sample_cells)
+                    splits = _quantile_splits(sample_keys, est_b)
+                    del sample_cells, sample_keys
+                del sample_ids
+                num_buckets = len(splits) + 1
 
                 spill_dtype, leaf_dtype = _build_node_record_dtype(db)
                 node_writer = _BucketSpillWriter(
                     scratch,
-                    "p1_b",
+                    "p1a_b" if has_missing_pos else "p1_b",
                     num_buckets,
                     spill_dtype,
                     max(4096, min(io_buffer_budget, p1_worker_budget // 4)),
@@ -1247,12 +1614,19 @@ def finalize_out_of_core(
                                 prev_folder / f"node_{name}.npy", start, stop
                             )
                             attr_vals[name] = (vals, CSRGraphDataBase._present(vals))
-                        c_pos = np.asarray(
-                            attr_vals[pos_attr][0], dtype=np.float64
-                        ).reshape(len(c_ids), ndims)
-                        c_keys = _interleave(
-                            np.floor((c_pos - origin) / db.cell_size).astype(np.int64)
-                        )
+                        if has_missing_pos:
+                            c_keys = np.zeros(len(c_ids), dtype=np.uint64)
+                            route_vals = c_ids
+                        else:
+                            c_pos = np.asarray(
+                                attr_vals[pos_attr][0], dtype=np.float64
+                            ).reshape(len(c_ids), ndims)
+                            c_keys = _interleave(
+                                np.floor((c_pos - origin) / db.cell_size).astype(
+                                    np.int64
+                                )
+                            )
+                            route_vals = c_keys
                         recs = _make_node_records(
                             spill_dtype,
                             c_ids,
@@ -1262,8 +1636,8 @@ def finalize_out_of_core(
                             node_attr_names,
                         )
                         bids = (
-                            np.searchsorted(split_keys, c_keys, side="right")
-                            if len(split_keys)
+                            np.searchsorted(splits, route_vals, side="right")
+                            if len(splits)
                             else np.zeros(len(c_ids), dtype=np.int64)
                         )
                         node_writer.append_grouped(bids, recs)
@@ -1300,14 +1674,19 @@ def finalize_out_of_core(
                                     )
                                     pres = np.zeros(slen, dtype=bool)
                                 attr_vals[name] = (vals, pres)
-                            c_pos = np.asarray(
-                                attr_vals[pos_attr][0], dtype=np.float64
-                            ).reshape(slen, ndims)
-                            c_keys = _interleave(
-                                np.floor((c_pos - origin) / db.cell_size).astype(
-                                    np.int64
+                            if has_missing_pos:
+                                c_keys = np.zeros(slen, dtype=np.uint64)
+                                route_vals = c_ids
+                            else:
+                                c_pos = np.asarray(
+                                    attr_vals[pos_attr][0], dtype=np.float64
+                                ).reshape(slen, ndims)
+                                c_keys = _interleave(
+                                    np.floor((c_pos - origin) / db.cell_size).astype(
+                                        np.int64
+                                    )
                                 )
-                            )
+                                route_vals = c_keys
                             recs = _make_node_records(
                                 spill_dtype,
                                 c_ids,
@@ -1317,8 +1696,8 @@ def finalize_out_of_core(
                                 node_attr_names,
                             )
                             bids = (
-                                np.searchsorted(split_keys, c_keys, side="right")
-                                if len(split_keys)
+                                np.searchsorted(splits, route_vals, side="right")
+                                if len(splits)
                                 else np.zeros(slen, dtype=np.int64)
                             )
                             node_writer.append_grouped(bids, recs)
@@ -1326,39 +1705,193 @@ def finalize_out_of_core(
 
                 node_writer.flush()
 
-                # Process buckets -> deduplicated, (key, id)-sorted leaves
                 next_leaf_id = itertools.count()
                 counter_lock = threading.Lock()
-                bucket_args = [
-                    (
-                        node_writer.paths[b],
-                        int(node_writer.counts[b]),
-                        spill_dtype,
-                        leaf_dtype,
-                        node_attr_names,
-                        p1_worker_budget,
-                        io_buffer_budget,
-                        origin,
-                        db.cell_size,
-                        pos_attr,
-                        ndims,
-                        scratch,
-                        next_leaf_id,
-                        counter_lock,
-                    )
-                    for b in range(num_buckets)
-                ]
-                if p1_workers > 1 and num_buckets > 1:
-                    with ThreadPoolExecutor(max_workers=p1_workers) as pool:
-                        bucket_leaves = list(
-                            pool.map(lambda a: _process_node_bucket(*a), bucket_args)
+                if has_missing_pos:
+                    # Stage 1A: Deduplicate by id across id-range buckets
+                    id_args = [
+                        (
+                            node_writer.paths[b],
+                            int(node_writer.counts[b]),
+                            spill_dtype,
+                            leaf_dtype,
+                            node_attr_names,
+                            p1_worker_budget,
+                            io_buffer_budget,
+                            pos_attr,
+                            ndims,
+                            scratch,
+                            next_leaf_id,
+                            counter_lock,
                         )
-                else:
-                    bucket_leaves = [_process_node_bucket(*a) for a in bucket_args]
+                        for b in range(num_buckets)
+                    ]
+                    if p1_workers > 1 and num_buckets > 1:
+                        with ThreadPoolExecutor(max_workers=p1_workers) as pool:
+                            id_chunks_nested = list(
+                                pool.map(lambda a: _dedup_id_bucket(*a), id_args)
+                            )
+                    else:
+                        id_chunks_nested = [_dedup_id_bucket(*a) for a in id_args]
+                    dedup_chunks = [c for sub in id_chunks_nested for c in sub]
+                    n_dedup = sum(c.count for c in dedup_chunks)
+                    _check_min_budget(memory_budget, n_dedup, params, "nodes")
 
-                leaves: list[_NodeLeaf] = [
-                    leaf for sublist in bucket_leaves for leaf in sublist
-                ]
+                    if n_dedup == 0:
+                        leaves = []
+                    else:
+                        still_nan = any(c.has_nan_pos for c in dedup_chunks)
+                        if still_nan:
+                            origin = np.full(ndims, np.nan, dtype=np.float64)
+                            morton_splits = np.empty(0, dtype=np.uint64)
+                        else:
+                            valid_mins = [
+                                c.min_valid_pos
+                                for c in dedup_chunks
+                                if c.min_valid_pos is not None
+                            ]
+                            dedup_min = np.min(np.stack(valid_mins, axis=0), axis=0)
+                            origin = np.floor(dedup_min / db.cell_size) * db.cell_size
+                            est_b2 = min(
+                                _MAX_INITIAL_PARTITIONS,
+                                max(
+                                    1,
+                                    math.ceil(
+                                        _SORT_OVERHEAD
+                                        * n_dedup
+                                        * params["r_n"]
+                                        / p1_worker_budget
+                                    ),
+                                ),
+                            )
+                            s_parts = [
+                                c.sample_pos
+                                for c in dedup_chunks
+                                if len(c.sample_pos) > 0
+                            ]
+                            if s_parts:
+                                dedup_sample = np.concatenate(s_parts, axis=0)
+                                s_cells = np.floor(
+                                    (dedup_sample - origin) / db.cell_size
+                                ).astype(np.int64)
+                                morton_splits = _quantile_splits(
+                                    _interleave(s_cells), est_b2
+                                )
+                                del dedup_sample, s_cells
+                            else:
+                                morton_splits = np.empty(0, dtype=np.uint64)
+
+                        morton_dtype = np.dtype(
+                            [
+                                ("key", np.uint64),
+                                ("id", ID_DTYPE),
+                                *[
+                                    (nm, *_field(db.meta["node_attrs"][nm]))
+                                    for nm in node_attr_names
+                                ],
+                            ]
+                        )
+                        num_m_buckets = len(morton_splits) + 1
+                        m_writer = _BucketSpillWriter(
+                            scratch,
+                            "p1b_b",
+                            num_m_buckets,
+                            morton_dtype,
+                            max(4096, min(io_buffer_budget, p1_worker_budget // 4)),
+                        )
+                        for dc in dedup_chunks:
+                            with open(dc.path, "rb") as f:
+                                while True:
+                                    chunk = np.fromfile(
+                                        f, dtype=leaf_dtype, count=stream_chunk_rows
+                                    )
+                                    if len(chunk) == 0:
+                                        break
+                                    c_pos = np.asarray(
+                                        chunk[pos_attr], dtype=np.float64
+                                    ).reshape(len(chunk), ndims)
+                                    c_keys = _interleave(
+                                        np.floor(
+                                            (c_pos - origin) / db.cell_size
+                                        ).astype(np.int64)
+                                    )
+                                    m_recs = np.empty(len(chunk), dtype=morton_dtype)
+                                    m_recs["key"] = c_keys
+                                    m_recs["id"] = chunk["id"]
+                                    for nm in node_attr_names:
+                                        m_recs[nm] = chunk[nm]
+                                    bids = (
+                                        np.searchsorted(
+                                            morton_splits, c_keys, side="right"
+                                        )
+                                        if len(morton_splits)
+                                        else np.zeros(len(chunk), dtype=np.int64)
+                                    )
+                                    m_writer.append_grouped(bids, m_recs)
+                            dc.path.unlink(missing_ok=True)
+                        m_writer.flush()
+
+                        m_args = [
+                            (
+                                m_writer.paths[b],
+                                int(m_writer.counts[b]),
+                                morton_dtype,
+                                leaf_dtype,
+                                node_attr_names,
+                                p1_worker_budget,
+                                io_buffer_budget,
+                                pos_attr,
+                                ndims,
+                                scratch,
+                                next_leaf_id,
+                                counter_lock,
+                            )
+                            for b in range(num_m_buckets)
+                        ]
+                        if p1_workers > 1 and num_m_buckets > 1:
+                            with ThreadPoolExecutor(max_workers=p1_workers) as pool:
+                                bucket_leaves = list(
+                                    pool.map(
+                                        lambda a: _sort_morton_leaf_bucket(*a), m_args
+                                    )
+                                )
+                        else:
+                            bucket_leaves = [
+                                _sort_morton_leaf_bucket(*a) for a in m_args
+                            ]
+                        leaves = [leaf for sublist in bucket_leaves for leaf in sublist]
+                else:
+                    # Standard single-stage Morton-bucketed dedup & sort
+                    bucket_args = [
+                        (
+                            node_writer.paths[b],
+                            int(node_writer.counts[b]),
+                            spill_dtype,
+                            leaf_dtype,
+                            node_attr_names,
+                            p1_worker_budget,
+                            io_buffer_budget,
+                            origin,
+                            db.cell_size,
+                            pos_attr,
+                            ndims,
+                            scratch,
+                            next_leaf_id,
+                            counter_lock,
+                        )
+                        for b in range(num_buckets)
+                    ]
+                    if p1_workers > 1 and num_buckets > 1:
+                        with ThreadPoolExecutor(max_workers=p1_workers) as pool:
+                            bucket_leaves = list(
+                                pool.map(
+                                    lambda a: _process_node_bucket(*a), bucket_args
+                                )
+                            )
+                    else:
+                        bucket_leaves = [_process_node_bucket(*a) for a in bucket_args]
+
+                    leaves = [leaf for sublist in bucket_leaves for leaf in sublist]
 
                 # Aggregate exact n, bounds, and cell counts across ordered leaves
                 n = sum(leaf.count for leaf in leaves)
@@ -1464,7 +1997,7 @@ def finalize_out_of_core(
         if n > 0:
             ids_mm = np.load(out_folder / "ids.npy", mmap_mode="r")
             try:
-                by_id = np.argsort(ids_mm, kind="stable").astype(ROW_DTYPE)
+                by_id = np.argsort(ids_mm, kind="stable").astype(ROW_DTYPE, copy=False)
                 sorted_ids = np.asarray(ids_mm[by_id], dtype=ID_DTYPE)
             finally:
                 del ids_mm
@@ -1523,7 +2056,7 @@ def finalize_out_of_core(
                     math.ceil(_SORT_OVERHEAD * est_edge_bytes / part_budget),
                 ),
             )
-            u_splits = _quantile_splits(sorted_ids, est_q)
+            u_splits = _quantile_splits(sorted_ids, est_q, assume_sorted=True)
             num_q = len(u_splits) + 1
 
             edge_spill_dtype, edge_kept_dtype, he_dtype = _build_edge_record_dtype(db)
@@ -1553,7 +2086,6 @@ def finalize_out_of_core(
                         r1 = int(
                             np.searchsorted(indptr_mm[r0 + 1 :], target_e, side="right")
                             + r0
-                            + 1
                         )
                         r1 = min(n_prev, max(r0 + 1, r1))
                         e_end = int(indptr_mm[r1])
