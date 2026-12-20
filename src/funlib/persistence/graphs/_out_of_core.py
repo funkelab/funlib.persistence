@@ -1501,12 +1501,12 @@ def finalize_out_of_core(
                 )
 
         logger.debug(
-            "Pass 0 scan: existing_nodes=%d pending_nodes=%d edges_only=%s missing_pos=%s elapsed=%.4fs",
+            "Pass 0 scan: existing_nodes=%d pending_nodes=%d edges_only=%s elapsed=%.4fs missing_pos=%s",
             n_existing,
             n_pending_nodes,
             edges_only,
-            has_missing_pos,
             time.perf_counter() - t0,
+            has_missing_pos,
         )
 
         out_folder.mkdir(parents=True, exist_ok=True)
